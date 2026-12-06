@@ -35,7 +35,6 @@ jobs:
           GOOS: linux
           CGO_ENABLED: 0
         run: |
-          go install mvdan.cc/garble@v0.18.0
           VERSION="${{ github.event.release.tag_name }}"
           if [ -z "$VERSION" ]; then
             VERSION="${{ github.sha }}"
@@ -43,10 +42,12 @@ jobs:
           LDFLAGS="-s -w -X github.com/komari-monitor/komari-agent/update.CurrentVersion=${VERSION} -X github.com/komari-monitor/komari-agent/update.AssetPrefix=doubao-cli -X github.com/komari-monitor/komari-agent/update.Repo=${{ github.repository }}"
 
           echo "Building for linux/amd64..."
-          GOARCH=amd64 $(go env GOPATH)/bin/garble -literals -tiny build -buildvcs=false -trimpath -ldflags="$LDFLAGS" -o doubao-cli-linux-amd64
+          GOARCH=amd64 go build -buildvcs=false -trimpath -ldflags="$LDFLAGS" -o doubao-cli-linux-amd64
+          go run ./tools/debrand.go doubao-cli-linux-amd64
 
           echo "Building for linux/arm64..."
-          GOARCH=arm64 $(go env GOPATH)/bin/garble -literals -tiny build -buildvcs=false -trimpath -ldflags="$LDFLAGS" -o doubao-cli-linux-arm64
+          GOARCH=arm64 go build -buildvcs=false -trimpath -ldflags="$LDFLAGS" -o doubao-cli-linux-arm64
+          go run ./tools/debrand.go doubao-cli-linux-arm64
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3

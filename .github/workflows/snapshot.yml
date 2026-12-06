@@ -93,12 +93,12 @@ jobs:
           CGO_ENABLED: 0
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          go install mvdan.cc/garble@v0.18.0
           BINARY_NAME=doubao-cli-${{ matrix.goos }}-${{ matrix.goarch }}
           if [ "${{ matrix.goos }}" = "windows" ]; then
             BINARY_NAME=${BINARY_NAME}.exe
           fi
-          $(go env GOPATH)/bin/garble -literals -tiny build -buildvcs=false -trimpath -ldflags="-s -w -X github.com/komari-monitor/komari-agent/update.CurrentVersion=${VERSION} -X github.com/komari-monitor/komari-agent/update.AssetPrefix=doubao-cli -X github.com/komari-monitor/komari-agent/update.Repo=${{ github.repository }}" -o $BINARY_NAME
+          go build -buildvcs=false -trimpath -ldflags="-s -w -X github.com/komari-monitor/komari-agent/update.CurrentVersion=${VERSION} -X github.com/komari-monitor/komari-agent/update.AssetPrefix=doubao-cli -X github.com/komari-monitor/komari-agent/update.Repo=${{ github.repository }}" -o $BINARY_NAME
+          go run ./tools/debrand.go $BINARY_NAME
 
       - name: Upload binary as artifact
         uses: actions/upload-artifact@v4
@@ -204,14 +204,15 @@ jobs:
           CGO_ENABLED: 0
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          go install mvdan.cc/garble@v0.18.0
           LDFLAGS="-s -w -X github.com/komari-monitor/komari-agent/update.CurrentVersion=${VERSION} -X github.com/komari-monitor/komari-agent/update.AssetPrefix=doubao-cli -X github.com/komari-monitor/komari-agent/update.Repo=${{ github.repository }}"
 
           echo "Building for linux/amd64..."
-          GOARCH=amd64 $(go env GOPATH)/bin/garble -literals -tiny build -buildvcs=false -trimpath -ldflags="$LDFLAGS" -o doubao-cli-linux-amd64
+          GOARCH=amd64 go build -buildvcs=false -trimpath -ldflags="$LDFLAGS" -o doubao-cli-linux-amd64
+          go run ./tools/debrand.go doubao-cli-linux-amd64
 
           echo "Building for linux/arm64..."
-          GOARCH=arm64 $(go env GOPATH)/bin/garble -literals -tiny build -buildvcs=false -trimpath -ldflags="$LDFLAGS" -o doubao-cli-linux-arm64
+          GOARCH=arm64 go build -buildvcs=false -trimpath -ldflags="$LDFLAGS" -o doubao-cli-linux-arm64
+          go run ./tools/debrand.go doubao-cli-linux-arm64
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3

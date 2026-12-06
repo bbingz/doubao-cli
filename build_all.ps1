@@ -24,15 +24,10 @@ $ForkRepo = if ($env:FORK_REPO) { $env:FORK_REPO } else { 'bbingz/doubao-cli' }
 if (-not $ForkRepo) { Write-Host 'WARNING: FORK_REPO is empty; auto-update will be disabled in this build.' -ForegroundColor Yellow }
 $ldflags = "-s -w -X github.com/komari-monitor/komari-agent/update.CurrentVersion=$version -X github.com/komari-monitor/komari-agent/update.AssetPrefix=$AssetPrefix -X github.com/komari-monitor/komari-agent/update.Repo=$ForkRepo"
 
-# Obfuscated build: garble scrambles package paths, symbol names and literals so
-# the binary no longer contains github.com/komari-monitor/... strings.
-# GARBLE=0 disables it for local debugging.
-$GarbleBin = $null
-if ("$env:GARBLE" -ne "0") {
-    $GarbleCmd = Get-Command garble -ErrorAction SilentlyContinue
-    if ($GarbleCmd) { $GarbleBin = $GarbleCmd.Source }
-    else { Write-Host 'NOTE: garble not found; building without obfuscation.' -ForegroundColor Yellow }
-}
+# Debranding: after the build, tools/debrand.go rewrites the upstream module
+# path in place with a same-length neutral string, so the binary no longer
+# contains github.com/komari-monitor/... (garble is not used: its Windows PE
+# output fails to load on Go 1.27).
 
 # Check go exists
 if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
@@ -62,11 +57,9 @@ foreach ($goos in $osList) {
         $env:GOARCH = $goarch
         $env:CGO_ENABLED = '0'
 
-        if ($GarbleBin) {
-            & $GarbleBin -literals -tiny build -buildvcs=false -trimpath -ldflags $ldflags -o "$outPath"
-        }
-        else {
-            & go build -buildvcs=false -trimpath -ldflags $ldflags -o "$outPath"
+        & go build -buildvcs=false -trimpath -ldflags $ldflags -o "$outPath"
+        if ($LASTEXITCODE -eq 0) {
+            & go run ./tools/debrand.go $outPath | Out-Null
         }
         if ($LASTEXITCODE -ne 0) {
             Write-Host "Failed to build for $goos/$goarch" -ForegroundColor $Red

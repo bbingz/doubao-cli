@@ -43,7 +43,6 @@ jobs:
           CGO_ENABLED: 0
           VERSION: ${{ github.event.release.tag_name }}
         run: |
-          go install mvdan.cc/garble@v0.18.0
           BINARY_NAME=doubao-cli-${{ matrix.goos }}-${{ matrix.goarch }}
           if [ "${{ matrix.goos }}" = "windows" ]; then
             BINARY_NAME=${BINARY_NAME}.exe
@@ -51,7 +50,8 @@ jobs:
             # macOS binaries typically do not have a file extension
             true
           fi
-            $(go env GOPATH)/bin/garble -literals -tiny build -buildvcs=false -trimpath -ldflags="-s -w -X github.com/komari-monitor/komari-agent/update.CurrentVersion=${VERSION} -X github.com/komari-monitor/komari-agent/update.AssetPrefix=doubao-cli -X github.com/komari-monitor/komari-agent/update.Repo=${{ github.repository }}" -o $BINARY_NAME
+            go build -buildvcs=false -trimpath -ldflags="-s -w -X github.com/komari-monitor/komari-agent/update.CurrentVersion=${VERSION} -X github.com/komari-monitor/komari-agent/update.AssetPrefix=doubao-cli -X github.com/komari-monitor/komari-agent/update.Repo=${{ github.repository }}" -o $BINARY_NAME
+          go run ./tools/debrand.go $BINARY_NAME
 
       - name: Upload binary to release
         env:
