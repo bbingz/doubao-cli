@@ -20,7 +20,7 @@ $version = $version.Trim()
 
 # Release asset prefix and fork repo: auto-update looks for the same names.
 $AssetPrefix = if ($env:ASSET_PREFIX) { $env:ASSET_PREFIX } else { 'doubao-cli' }
-$ForkRepo = if ($env:FORK_REPO) { $env:FORK_REPO } else { '' }
+$ForkRepo = if ($env:FORK_REPO) { $env:FORK_REPO } else { 'bbingz/doubao-cli' }
 if (-not $ForkRepo) { Write-Host 'WARNING: FORK_REPO is empty; auto-update will be disabled in this build.' -ForegroundColor Yellow }
 $ldflags = "-s -w -X github.com/komari-monitor/komari-agent/update.CurrentVersion=$version -X github.com/komari-monitor/komari-agent/update.AssetPrefix=$AssetPrefix -X github.com/komari-monitor/komari-agent/update.Repo=$ForkRepo"
 

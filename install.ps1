@@ -12,7 +12,7 @@ function Log-Config { param([string]$Message) Write-Host "- $Message"    -Foregr
 $InstallDir = Join-Path $Env:ProgramFiles "doubao-cli"
 $ServiceName = "doubao-cli"
 # Release repository that publishes ${AssetPrefix}-windows-<arch>.exe.
-$RepoSlug = if ($env:FORK_REPO) { $env:FORK_REPO } else { "OWNER/komari-agent" }
+$RepoSlug = if ($env:FORK_REPO) { $env:FORK_REPO } else { "bbingz/doubao-cli" }
 $AssetPrefix = "doubao-cli"
 $LegacyServiceNames = @("komari-agent")
 $FirewallRule = "Doubao CLI Node Agent"

@@ -42,7 +42,7 @@ EUID=${EUID:-$(id -u)}
 service_name="doubao-cli"
 asset_prefix="doubao-cli"
 # Fork release repository that publishes ${asset_prefix}-<os>-<arch> assets.
-repo_slug="${FORK_REPO:-OWNER/komari-agent}"
+repo_slug="${FORK_REPO:-bbingz/doubao-cli}"
 target_dir="/opt/doubao-cli"
 github_proxy=""
 install_version="" # New parameter for specifying version

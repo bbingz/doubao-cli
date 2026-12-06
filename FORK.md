@@ -23,7 +23,7 @@ keeps speaking the same protocol.
 ## Build
 
 ```sh
-FORK_REPO=<owner>/komari-agent ./build_all.sh      # or build_all.ps1 on Windows
+./build_all.sh      # or build_all.ps1 on Windows (FORK_REPO defaults to bbingz/doubao-cli)
 ```
 
 * `ASSET_PREFIX` (default `doubao-cli`) is the release asset name prefix.
@@ -45,15 +45,15 @@ go build -trimpath -ldflags "-s -w \
 
 ## Install
 
-Both installers now require the fork repository (the placeholder
-`OWNER/komari-agent` aborts the install):
+Both installers default to `bbingz/doubao-cli`; pass `--install-repo` (or
+`FORK_REPO`) to use another owner/repo:
 
 ```powershell
-.\install.ps1 --install-repo <owner>/komari-agent -e https://panel.example -t TOKEN
+.\install.ps1 -e https://panel.example -t TOKEN
 ```
 
 ```sh
-sh install.sh --install-repo <owner>/komari-agent -e https://panel.example -t TOKEN
+sh install.sh -e https://panel.example -t TOKEN
 ```
 
 Defaults on this branch:

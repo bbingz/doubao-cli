@@ -18,7 +18,7 @@ VERSION=$(git describe --tags --abbrev=0 2>/dev/null || echo "dev")
 
 # 发布产物前缀与仓库：fork 用同名产物发布，自动更新才不会断
 ASSET_PREFIX="${ASSET_PREFIX:-doubao-cli}"
-FORK_REPO="${FORK_REPO:-}"
+FORK_REPO="${FORK_REPO:-bbingz/doubao-cli}"
 if [ -z "$FORK_REPO" ]; then
   echo "WARNING: FORK_REPO is empty; auto-update will be disabled in this build."
 fi
