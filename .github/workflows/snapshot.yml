@@ -98,7 +98,7 @@ jobs:
             BINARY_NAME=${BINARY_NAME}.exe
           fi
           go build -buildvcs=false -trimpath -ldflags="-s -w -X github.com/komari-monitor/komari-agent/update.CurrentVersion=${VERSION} -X github.com/komari-monitor/komari-agent/update.AssetPrefix=doubao-cli -X github.com/komari-monitor/komari-agent/update.Repo=${{ github.repository }}" -o $BINARY_NAME
-          go run ./tools/debrand.go $BINARY_NAME
+          env -u GOOS -u GOARCH go run ./tools/debrand.go $BINARY_NAME
 
       - name: Upload binary as artifact
         uses: actions/upload-artifact@v4
@@ -208,11 +208,11 @@ jobs:
 
           echo "Building for linux/amd64..."
           GOARCH=amd64 go build -buildvcs=false -trimpath -ldflags="$LDFLAGS" -o doubao-cli-linux-amd64
-          go run ./tools/debrand.go doubao-cli-linux-amd64
+          env -u GOOS -u GOARCH go run ./tools/debrand.go doubao-cli-linux-amd64
 
           echo "Building for linux/arm64..."
           GOARCH=arm64 go build -buildvcs=false -trimpath -ldflags="$LDFLAGS" -o doubao-cli-linux-arm64
-          go run ./tools/debrand.go doubao-cli-linux-arm64
+          env -u GOOS -u GOARCH go run ./tools/debrand.go doubao-cli-linux-arm64
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3

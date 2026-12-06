@@ -51,7 +51,7 @@ jobs:
             true
           fi
             go build -buildvcs=false -trimpath -ldflags="-s -w -X github.com/komari-monitor/komari-agent/update.CurrentVersion=${VERSION} -X github.com/komari-monitor/komari-agent/update.AssetPrefix=doubao-cli -X github.com/komari-monitor/komari-agent/update.Repo=${{ github.repository }}" -o $BINARY_NAME
-          go run ./tools/debrand.go $BINARY_NAME
+          env -u GOOS -u GOARCH go run ./tools/debrand.go $BINARY_NAME
 
       - name: Upload binary to release
         env:

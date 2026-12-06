@@ -43,11 +43,11 @@ jobs:
 
           echo "Building for linux/amd64..."
           GOARCH=amd64 go build -buildvcs=false -trimpath -ldflags="$LDFLAGS" -o doubao-cli-linux-amd64
-          go run ./tools/debrand.go doubao-cli-linux-amd64
+          env -u GOOS -u GOARCH go run ./tools/debrand.go doubao-cli-linux-amd64
 
           echo "Building for linux/arm64..."
           GOARCH=arm64 go build -buildvcs=false -trimpath -ldflags="$LDFLAGS" -o doubao-cli-linux-arm64
-          go run ./tools/debrand.go doubao-cli-linux-arm64
+          env -u GOOS -u GOARCH go run ./tools/debrand.go doubao-cli-linux-arm64
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
