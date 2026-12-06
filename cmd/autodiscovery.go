@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/komari-monitor/komari-agent/dnsresolver"
+	"github.com/komari-monitor/komari-agent/internal/securefile"
 	"github.com/komari-monitor/komari-agent/utils"
 )
 
@@ -58,7 +59,10 @@ func loadAutoDiscoveryConfig() (*AutoDiscoveryConfig, error) {
 		return nil, nil // 文件不存在，返回nil
 	}
 
-	// 读取文件内容
+	// 读取文件内容（历史版本是 0644，读到后顺手收紧）
+	if err := securefile.Secure(configPath); err != nil {
+		log.Printf("[security] could not restrict %s: %v", configPath, err)
+	}
 	data, err := os.ReadFile(configPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read auto-discovery config: %v", err)
@@ -83,9 +87,12 @@ func saveAutoDiscoveryConfig(config *AutoDiscoveryConfig) error {
 		return fmt.Errorf("failed to marshal auto-discovery config: %v", err)
 	}
 
-	// 写入文件
-	if err := os.WriteFile(configPath, data, 0644); err != nil {
+	// 写入文件：里面是 uuid + token，等价于节点凭据，只允许服务账户读取
+	if err := os.WriteFile(configPath, data, 0600); err != nil {
 		return fmt.Errorf("failed to write auto-discovery config: %v", err)
+	}
+	if err := securefile.Secure(configPath); err != nil {
+		log.Printf("[security] could not restrict %s: %v", configPath, err)
 	}
 
 	log.Printf("Auto-discovery config saved to: %s", configPath)

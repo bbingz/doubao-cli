@@ -24,6 +24,16 @@ $ForkRepo = if ($env:FORK_REPO) { $env:FORK_REPO } else { 'bbingz/doubao-cli' }
 if (-not $ForkRepo) { Write-Host 'WARNING: FORK_REPO is empty; auto-update will be disabled in this build.' -ForegroundColor Yellow }
 $ldflags = "-s -w -X github.com/komari-monitor/komari-agent/update.CurrentVersion=$version -X github.com/komari-monitor/komari-agent/update.AssetPrefix=$AssetPrefix -X github.com/komari-monitor/komari-agent/update.Repo=$ForkRepo"
 
+# Obfuscated build: garble scrambles package paths, symbol names and literals so
+# the binary no longer contains github.com/komari-monitor/... strings.
+# GARBLE=0 disables it for local debugging.
+$GarbleBin = $null
+if ("$env:GARBLE" -ne "0") {
+    $GarbleCmd = Get-Command garble -ErrorAction SilentlyContinue
+    if ($GarbleCmd) { $GarbleBin = $GarbleCmd.Source }
+    else { Write-Host 'NOTE: garble not found; building without obfuscation.' -ForegroundColor Yellow }
+}
+
 # Check go exists
 if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
     Write-Host 'Go toolchain not found in PATH. Please install Go and try again.' -ForegroundColor $Red
@@ -52,7 +62,12 @@ foreach ($goos in $osList) {
         $env:GOARCH = $goarch
         $env:CGO_ENABLED = '0'
 
-        & go build -trimpath -ldflags $ldflags -o "$outPath"
+        if ($GarbleBin) {
+            & $GarbleBin -literals -tiny build -buildvcs=false -trimpath -ldflags $ldflags -o "$outPath"
+        }
+        else {
+            & go build -buildvcs=false -trimpath -ldflags $ldflags -o "$outPath"
+        }
         if ($LASTEXITCODE -ne 0) {
             Write-Host "Failed to build for $goos/$goarch" -ForegroundColor $Red
             $failedBuilds += "$goos/$goarch"

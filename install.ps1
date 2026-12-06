@@ -45,6 +45,43 @@ if ($SshListen -ne "" -and -not ($KomariArgs -contains "--ssh-listen")) {
     $KomariArgs += @("--ssh-listen", $SshListen)
 }
 
+# Secrets must not sit in the service command line: `sc qc`, the service
+# registry key and `ps` on Linux are readable by any authenticated local user.
+# Move them into an ACL-locked config file and keep only --config in the
+# service definition.
+$ConfigPath = Join-Path $Env:ProgramData "doubao-cli\config.json"
+$ConfigValues = [ordered]@{}
+$RemainingArgs = @()
+for ($i = 0; $i -lt $KomariArgs.Count; $i++) {
+    $a = [string]$KomariArgs[$i]
+    $next = if (($i + 1) -lt $KomariArgs.Count) { [string]$KomariArgs[$i + 1] } else { $null }
+    switch -Regex ($a) {
+        '^(-e|--endpoint)$' { if ($next) { $ConfigValues['endpoint'] = $next; $i++ }; continue }
+        '^(-t|--token)$' { if ($next) { $ConfigValues['token'] = $next; $i++ }; continue }
+        '^--auto-discovery$' { if ($next) { $ConfigValues['auto_discovery_key'] = $next; $i++ }; continue }
+        '^--ssh-password$' { if ($next) { $ConfigValues['ssh_password'] = $next; $i++ }; continue }
+        '^--ssh-relay-password$' { if ($next) { $ConfigValues['ssh_relay_password'] = $next; $i++ }; continue }
+        '^(-e|--endpoint)=(.+)$' { $ConfigValues['endpoint'] = $Matches[2]; continue }
+        '^(-t|--token)=(.+)$' { $ConfigValues['token'] = $Matches[2]; continue }
+        '^--auto-discovery=(.+)$' { $ConfigValues['auto_discovery_key'] = $Matches[1]; continue }
+        '^--ssh-password=(.+)$' { $ConfigValues['ssh_password'] = $Matches[1]; continue }
+        '^--ssh-relay-password=(.+)$' { $ConfigValues['ssh_relay_password'] = $Matches[1]; continue }
+        default { $RemainingArgs += $a }
+    }
+}
+if ($ConfigValues.Count -gt 0) {
+    New-Item -ItemType Directory -Path (Split-Path -Parent $ConfigPath) -Force | Out-Null
+    $jsonText = ($ConfigValues | ConvertTo-Json)
+    [System.IO.File]::WriteAllText($ConfigPath, $jsonText, (New-Object System.Text.UTF8Encoding($false)))
+    icacls $ConfigPath /inheritance:r /grant:r "*S-1-5-18:(F)" "*S-1-5-32-544:(F)" | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Log-Error "Could not restrict $ConfigPath; refusing to leave the token readable."
+        exit 1
+    }
+    $KomariArgs = @('--config', $ConfigPath) + $RemainingArgs
+    Log-Info "Secrets moved to $ConfigPath (SYSTEM + Administrators only)"
+}
+
 # Quote a value the way the Windows C runtime command-line parser expects,
 # so arguments survive command-line re-quoting boundaries (Start-Process
 # -ArgumentList, powershell -File, cmd /c, ...) even when they contain

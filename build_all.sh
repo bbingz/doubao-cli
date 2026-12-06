@@ -13,6 +13,18 @@ ARCH_LIST=("amd64" "arm64" "386" "arm" "loong64")
 # 创建构建目录
 mkdir -p ./build
 
+# 混淆构建：garble 会把包路径、符号名和字符串字面量一起打散，
+# 编译产物里不再出现 github.com/komari-monitor/... 这类可归因字符串。
+# GARBLE=0 可关闭，便于本地调试。
+GARBLE_BIN="${GARBLE_BIN:-$(command -v garble 2>/dev/null || true)}"
+USE_GARBLE="${GARBLE:-1}"
+if [ "$USE_GARBLE" = "1" ] && [ -n "$GARBLE_BIN" ]; then
+  BUILD_CMD="$GARBLE_BIN -literals -tiny"
+else
+  BUILD_CMD="go"
+  echo "NOTE: garble not found or disabled; building without obfuscation."
+fi
+
 # 获取当前版本
 VERSION=$(git describe --tags --abbrev=0 2>/dev/null || echo "dev")
 
@@ -46,7 +58,7 @@ for GOOS in "${OS_LIST[@]}"; do
     fi
 
     # 构建二进制文件
-    env GOOS=$GOOS GOARCH=$GOARCH CGO_ENABLED=0 go build -trimpath -ldflags="$LDFLAGS" -o "./build/$BINARY_NAME"
+    env GOOS=$GOOS GOARCH=$GOARCH CGO_ENABLED=0 ${BUILD_CMD} build -buildvcs=false -trimpath -ldflags="$LDFLAGS" -o "./build/$BINARY_NAME"
 
     if [ $? -ne 0 ]; then
       echo -e "${RED}Failed to build for $GOOS/$GOARCH${NC}"

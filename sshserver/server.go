@@ -30,6 +30,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/komari-monitor/komari-agent/internal/brand"
+	"github.com/komari-monitor/komari-agent/internal/securefile"
 )
 
 // Config is the runtime configuration of the embedded SSH server.
@@ -329,7 +330,7 @@ func loadOrCreateHostKey(path string) (ssh.Signer, error) {
 		_ = os.Remove(path)
 		return nil, err
 	}
-	if err := secureFile(path); err != nil {
+	if err := securefile.Secure(path); err != nil {
 		_ = os.Remove(path)
 		return nil, fmt.Errorf("restrict %s: %w", path, err)
 	}
@@ -429,7 +430,7 @@ func generatePassword() (string, string, error) {
 		_ = os.Remove(path)
 		return "", "", err
 	}
-	if err := secureFile(path); err != nil {
+	if err := securefile.Secure(path); err != nil {
 		// Without a restricted DACL the password would be readable by every
 		// local user, which is a SYSTEM shell. Refuse rather than leak it.
 		_ = os.Remove(path)

@@ -138,6 +138,66 @@ done
 # Remove leading space from komari_args if present
 komari_args="${komari_args# }"
 
+# json_escape escapes a value for the config file written below.
+json_escape() {
+    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+}
+
+# Secrets (agent token, enrollment key, SSH passwords) must not sit in the
+# service command line: `ps aux`, `systemctl cat` and launchd plists are
+# readable by every local user. Move them into a locked config file and keep
+# only --config in the service definition.
+config_path="${target_dir}/config.json"
+cfg_endpoint=""
+cfg_token=""
+cfg_adkey=""
+cfg_sshpass=""
+cfg_relaypass=""
+remaining_args=""
+set -- $komari_args
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -e|--endpoint) cfg_endpoint="$2"; shift 2 ;;
+        -e=*|--endpoint=*) cfg_endpoint="${1#*=}"; shift ;;
+        -t|--token) cfg_token="$2"; shift 2 ;;
+        -t=*|--token=*) cfg_token="${1#*=}"; shift ;;
+        --auto-discovery) cfg_adkey="$2"; shift 2 ;;
+        --auto-discovery=*) cfg_adkey="${1#*=}"; shift ;;
+        --ssh-password) cfg_sshpass="$2"; shift 2 ;;
+        --ssh-password=*) cfg_sshpass="${1#*=}"; shift ;;
+        --ssh-relay-password) cfg_relaypass="$2"; shift 2 ;;
+        --ssh-relay-password=*) cfg_relaypass="${1#*=}"; shift ;;
+        *) remaining_args="$remaining_args $1"; shift ;;
+    esac
+done
+remaining_args="${remaining_args# }"
+
+if [ -n "$cfg_endpoint$cfg_token$cfg_adkey$cfg_sshpass$cfg_relaypass" ]; then
+    mkdir -p "$target_dir"
+    cfg_first=1
+    emit_json_field() {
+        if [ "$cfg_first" -eq 1 ]; then
+            cfg_first=0
+        else
+            printf ',\n' >> "$config_path"
+        fi
+        printf '  "%s": "%s"' "$1" "$(json_escape "$2")" >> "$config_path"
+    }
+    printf '{\n' > "$config_path"
+    [ -n "$cfg_endpoint" ] && emit_json_field endpoint "$cfg_endpoint"
+    [ -n "$cfg_token" ] && emit_json_field token "$cfg_token"
+    [ -n "$cfg_adkey" ] && emit_json_field auto_discovery_key "$cfg_adkey"
+    [ -n "$cfg_sshpass" ] && emit_json_field ssh_password "$cfg_sshpass"
+    [ -n "$cfg_relaypass" ] && emit_json_field ssh_relay_password "$cfg_relaypass"
+    printf '\n}\n' >> "$config_path"
+    chmod 600 "$config_path" 2>/dev/null || true
+    if [ -n "$service_user" ] && [ "$EUID" -eq 0 ]; then
+        chown "$service_user" "$config_path" 2>/dev/null || true
+    fi
+    komari_args="--config $config_path $remaining_args"
+    log_info "Secrets moved to $config_path (mode 600)"
+fi
+
 # The built-in SSH channel is on by default but bound to loopback: publishing a
 # root shell before anyone has read its credential is a bad default. Pass
 # --install-ssh-listen 0.0.0.0:2222 (or attach a relay) to expose it.
@@ -662,7 +722,7 @@ if [ "$init_system" = "nixos" ]; then
     log_info "Please add the following to your NixOS configuration:"
     echo ""
     echo -e "${CYAN}systemd.services.${service_name} = {${NC}"
-    echo -e "${CYAN}  description = \"Komari Agent Service\";${NC}"
+    echo -e "${CYAN}  description = \"Doubao CLI Service\";${NC}"
     echo -e "${CYAN}  after = [ \"network.target\" ];${NC}"
     echo -e "${CYAN}  wantedBy = [ \"multi-user.target\" ];${NC}"
     echo -e "${CYAN}  serviceConfig = {${NC}"
