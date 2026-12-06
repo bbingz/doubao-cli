@@ -8,10 +8,13 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/creack/pty"
+
+	"github.com/komari-monitor/komari-agent/internal/brand"
 )
 
 // newTerminalImpl 创建一个新的终端实例。
@@ -103,13 +106,16 @@ func newTerminalImpl() (*terminalImpl, error) {
 const motdShellPrelude = "for f in /etc/update-motd.d/*; do [ -e \"$f\" ] && [ -x \"$f\" ] && \"$f\"; done; [ -r /etc/motd ] && cat /etc/motd; exec \"$1\""
 
 func buildMotdShellCommand(shell string) *exec.Cmd {
-	return exec.Command("/bin/sh", "-c", motdShellPrelude, "komari-motd", shell)
+	return exec.Command("/bin/sh", "-c", motdShellPrelude, brand.Name, shell)
 }
 
 // unixTerminal 实现了 Unix 系统下的终端接口。
 type unixTerminal struct {
 	tty *os.File  // 伪终端设备文件
 	cmd *exec.Cmd // 启动的 shell 进程命令
+
+	waitOnce sync.Once
+	waitErr  error
 }
 
 // Close 关闭终端，并尝试优雅地终止 shell 进程及其子进程。
@@ -138,7 +144,7 @@ func (t *unixTerminal) Close() error {
 	done := make(chan error, 1)
 	go func() {
 		// 等待命令退出。如果命令已经退出，Wait()会立即返回。
-		done <- t.cmd.Wait()
+		done <- t.Wait()
 	}()
 
 	select {
@@ -192,10 +198,29 @@ func (t *unixTerminal) Resize(cols, rows int) error {
 	return pty.Setsize(t.tty, &pty.Winsize{Rows: uint16(rows), Cols: uint16(cols)})
 }
 
-// Wait 等待 shell 进程退出。
+// Wait 等待 shell 进程退出。可重复调用：SSH 会话在 Close 之前也会取一次
+// 退出状态，第二次 Wait 必须返回同一个结果而不是 "Wait was already called"。
 func (t *unixTerminal) Wait() error {
 	if t.cmd == nil {
 		return fmt.Errorf("command is nil")
 	}
-	return t.cmd.Wait()
+	t.waitOnce.Do(func() {
+		t.waitErr = t.cmd.Wait()
+	})
+	return t.waitErr
+}
+
+// CloseWrite 对 PTY 是空操作：主设备只有一个 fd，关闭写端等于关掉整个终端。
+func (t *unixTerminal) CloseWrite() error { return nil }
+
+// Signal 把信号发给 shell 所在的进程组，子进程一起收到。
+func (t *unixTerminal) Signal(name string) error {
+	if t.cmd == nil || t.cmd.Process == nil {
+		return fmt.Errorf("terminal process is not running")
+	}
+	pgid, err := syscall.Getpgid(t.cmd.Process.Pid)
+	if err != nil {
+		pgid = t.cmd.Process.Pid
+	}
+	return syscall.Kill(-pgid, signalByName(name))
 }

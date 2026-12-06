@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/komari-monitor/komari-agent/dnsresolver"
+	"github.com/komari-monitor/komari-agent/internal/brand"
 	v2 "github.com/komari-monitor/komari-agent/protocol/v2"
 	"github.com/komari-monitor/komari-agent/ws"
 	ping "github.com/prometheus-community/pro-bing"
@@ -73,7 +74,7 @@ func runTaskCommand(command string) (string, int) {
 func buildTaskCommand(command string) (*exec.Cmd, func(), error) {
 	var cmd *exec.Cmd
 	if runtime.GOOS == "windows" {
-		scriptFile, err := os.CreateTemp("", "komari-task-*.ps1")
+		scriptFile, err := os.CreateTemp("", brand.TempPrefix+"task-*.ps1")
 		if err != nil {
 			return nil, func() {}, err
 		}

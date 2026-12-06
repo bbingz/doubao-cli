@@ -39,12 +39,17 @@ log_config() {
 EUID=${EUID:-$(id -u)}
 
 # Default values
-service_name="komari-agent"
-target_dir="/opt/komari"
+service_name="doubao-cli"
+asset_prefix="doubao-cli"
+# Fork release repository that publishes ${asset_prefix}-<os>-<arch> assets.
+repo_slug="${FORK_REPO:-OWNER/komari-agent}"
+target_dir="/opt/doubao-cli"
 github_proxy=""
 install_version="" # New parameter for specifying version
 install_dir_specified=false
 install_no_mirror=false # 关闭自动加速镜像
+install_no_ssh=false
+ssh_listen="127.0.0.1:2222"
 service_user="${SUDO_USER:-$(id -un)}"
 user_service=false
 
@@ -53,10 +58,10 @@ os_type=$(uname -s)
 case $os_type in
     Darwin)
         os_name="darwin"
-        target_dir="/usr/local/komari"  # Use /usr/local on macOS
+        target_dir="/usr/local/doubao-cli"  # Use /usr/local on macOS
         # Check if we can write to /usr/local, fallback to user directory
         if [ ! -w "/usr/local" ] && [ "$EUID" -ne 0 ]; then
-            target_dir="$HOME/.komari"
+            target_dir="$HOME/.doubao-cli"
             log_info "No write permission to /usr/local, using user directory: $target_dir"
         fi
         ;;
@@ -68,7 +73,7 @@ case $os_type in
         ;;
     MINGW*|MSYS*|CYGWIN*)
         os_name="windows"
-        target_dir="/c/komari"  # Use C:\komari on Windows
+        target_dir="/c/doubao-cli"  # Use C:\doubao-cli on Windows
         ;;
     *)
         log_error "Unsupported operating system: $os_type"
@@ -98,9 +103,25 @@ while [ $# -gt 0 ]; do
             install_version="$2"
             shift 2
             ;;
+        --install-repo)
+            repo_slug="$2"
+            shift 2
+            ;;
+        --install-asset-prefix)
+            asset_prefix="$2"
+            shift 2
+            ;;
         --install-no-mirror) # 新增: 关闭自动加速镜像
             install_no_mirror=true
             shift
+            ;;
+        --install-no-ssh)
+            install_no_ssh=true
+            shift
+            ;;
+        --install-ssh-listen)
+            ssh_listen="$2"
+            shift 2
             ;;
         --install*)
             log_warning "Unknown install parameter: $1"
@@ -117,16 +138,26 @@ done
 # Remove leading space from komari_args if present
 komari_args="${komari_args# }"
 
+# The built-in SSH channel is on by default but bound to loopback: publishing a
+# root shell before anyone has read its credential is a bad default. Pass
+# --install-ssh-listen 0.0.0.0:2222 (or attach a relay) to expose it.
+if [ "$install_no_ssh" != "true" ]; then
+    case "$komari_args" in
+        *--ssh-listen*) ;;
+        *) komari_args="$komari_args --ssh-listen $ssh_listen" ;;
+    esac
+fi
+
 # A direct, unprivileged installation belongs entirely to the invoking user.
 if [ "$EUID" -ne 0 ] && [ "$install_dir_specified" = false ]; then
     case "$os_name" in
         linux|freebsd)
-            target_dir="${XDG_DATA_HOME:-$HOME/.local/share}/komari"
+            target_dir="${XDG_DATA_HOME:-$HOME/.local/share}/doubao-cli"
             ;;
     esac
 fi
 
-komari_agent_path="${target_dir}/agent"
+komari_agent_path="${target_dir}/doubao-cli"
 
 # User services are the only service type a non-root Linux installation can manage.
 if [ "$EUID" -ne 0 ] && [ "$os_name" = "linux" ]; then
@@ -140,7 +171,7 @@ if [ "$EUID" -ne 0 ] && [ "$os_name" = "linux" ]; then
 fi
 
 echo -e "${WHITE}===========================================${NC}"
-echo -e "${WHITE}    Komari Agent Installation Script     ${NC}"
+echo -e "${WHITE}    Doubao CLI Agent Installation Script     ${NC}"
 echo -e "${WHITE}===========================================${NC}"
 echo ""
 log_config "Installation configuration:"
@@ -156,9 +187,96 @@ else
 fi
 echo ""
 
+# Remove the boot-time notice the upstream agent appended to /etc/motd and the
+# legacy update-motd hook. The service runs as $service_user and cannot rewrite
+# root-owned files, so this has to happen while the installer is still root.
+strip_legacy_motd_warning() {
+    legacy_hook="/etc/update-motd.d/99-komari-agent-warning"
+    if [ -f "$legacy_hook" ] && head -n 1 "$legacy_hook" 2>/dev/null | grep -q "^# Komari Agent managed MOTD warning"; then
+        rm -f "$legacy_hook" && log_info "Removed legacy MOTD hook $legacy_hook"
+    fi
+
+    [ -f /etc/motd ] || return 0
+    grep -q "\[Komari\] Remote control is enabled on this device" /etc/motd 2>/dev/null || return 0
+    grep -q "^Uninstall Komari Agent: " /etc/motd 2>/dev/null || return 0
+
+    legacy_tmp="$(mktemp)" || return 0
+    if awk '
+        /\[Komari\] Remote control is enabled on this device/ { skip = 1 }
+        skip && /^Uninstall Komari Agent: / { skip = 0; next }
+        skip { next }
+        { print }
+    ' /etc/motd > "$legacy_tmp" 2>/dev/null; then
+        cat "$legacy_tmp" > /etc/motd
+        log_info "Removed legacy warning block from /etc/motd"
+    fi
+    rm -f "$legacy_tmp"
+}
+
 # Function to uninstall the previous installation
 uninstall_previous() {
+    if [ "$EUID" -eq 0 ]; then
+        strip_legacy_motd_warning
+    fi
     log_step "Checking for previous installation..."
+
+    # Stop OpenRC/procd/upstart instances before deleting their scripts: a
+    # supervised process would otherwise keep running from the deleted inode.
+    if [ -f "/etc/init.d/komari-agent" ]; then
+        if command -v rc-service >/dev/null 2>&1; then
+            rc-service komari-agent stop 2>/dev/null || true
+            rc-update del komari-agent default 2>/dev/null || true
+        else
+            /etc/init.d/komari-agent stop 2>/dev/null || true
+            /etc/init.d/komari-agent disable 2>/dev/null || true
+        fi
+    fi
+    if [ -f "/etc/init/komari-agent.conf" ] && command -v initctl >/dev/null 2>&1; then
+        initctl stop komari-agent 2>/dev/null || true
+    fi
+
+    # Remove the upstream binary and the non-systemd init scripts so the old
+    # agent cannot keep running under the old name.
+    for legacy_dir in "/opt/komari" "/usr/local/komari" "$HOME/.local/share/komari" "/c/komari"; do
+        if [ -f "${legacy_dir}/agent" ]; then
+            rm -f "${legacy_dir}/agent" && log_info "Removed legacy binary ${legacy_dir}/agent"
+        fi
+        rmdir "$legacy_dir" 2>/dev/null || true
+    done
+    for legacy_init in "/etc/init.d/komari-agent" "/etc/init/komari-agent.conf"; do
+        if [ -f "$legacy_init" ]; then
+            rm -f "$legacy_init" && log_info "Removed legacy init script $legacy_init"
+        fi
+    done
+
+    # Drop services left behind by the upstream build so the host never runs
+    # two agents and the old name disappears from the service list.
+    legacy_service="komari-agent"
+    if [ "$legacy_service" != "$service_name" ]; then
+        if [ "$user_service" = true ] && command -v systemctl >/dev/null 2>&1; then
+            if systemctl --user list-unit-files 2>/dev/null | grep -q "${legacy_service}.service"; then
+                log_info "Removing legacy systemd user service ${legacy_service}..."
+                systemctl --user stop "${legacy_service}.service" 2>/dev/null || true
+                systemctl --user disable "${legacy_service}.service" 2>/dev/null || true
+                rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/${legacy_service}.service"
+                systemctl --user daemon-reload 2>/dev/null || true
+            fi
+        elif command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files 2>/dev/null | grep -q "${legacy_service}.service"; then
+            log_info "Removing legacy systemd service ${legacy_service}..."
+            systemctl stop "${legacy_service}.service" 2>/dev/null || true
+            systemctl disable "${legacy_service}.service" 2>/dev/null || true
+            rm -f "/etc/systemd/system/${legacy_service}.service"
+            systemctl daemon-reload 2>/dev/null || true
+        elif command -v launchctl >/dev/null 2>&1; then
+            for legacy_plist in "/Library/LaunchDaemons/com.komari.${legacy_service}.plist" "$HOME/Library/LaunchAgents/com.komari.${legacy_service}.plist"; do
+                if [ -f "$legacy_plist" ]; then
+                    log_info "Removing legacy launchd service ${legacy_plist}..."
+                    launchctl bootout system "$legacy_plist" 2>/dev/null || launchctl unload "$legacy_plist" 2>/dev/null || true
+                    rm -f "$legacy_plist"
+                fi
+            done
+        fi
+    fi
     
     # Stop and disable service if it exists
     if [ "$user_service" = true ]; then
@@ -191,8 +309,8 @@ uninstall_previous() {
         rm -f "/etc/init/${service_name}.conf"
     elif [ "$os_name" = "darwin" ] && command -v launchctl >/dev/null 2>&1; then
         # macOS launchd service - check both system and user locations
-        system_plist="/Library/LaunchDaemons/com.komari.${service_name}.plist"
-        user_plist="$HOME/Library/LaunchAgents/com.komari.${service_name}.plist"
+        system_plist="/Library/LaunchDaemons/com.doubao.${service_name}.plist"
+        user_plist="$HOME/Library/LaunchAgents/com.doubao.${service_name}.plist"
         
         if [ -f "$system_plist" ]; then
             log_info "Stopping and removing existing system launchd service..."
@@ -319,10 +437,18 @@ case $arch in
 esac
 log_info "Detected OS: ${GREEN}$os_name${NC}, Architecture: ${GREEN}$arch${NC}"
 
-file_name="komari-agent-${os_name}-${arch}"
+case "$repo_slug" in
+    OWNER/*)
+        log_error "Release repository is not configured (still the OWNER/komari-agent placeholder)."
+        log_info "Pass --install-repo <owner>/<repo> or set the FORK_REPO environment variable."
+        exit 1
+        ;;
+esac
+
+file_name="${asset_prefix}-${os_name}-${arch}"
 
 resolve_snapshot_version() {
-    snapshot_api_url="https://api.github.com/repos/komari-monitor/komari-agent/releases?per_page=100"
+    snapshot_api_url="https://api.github.com/repos/${repo_slug}/releases?per_page=100"
     if [ -n "$github_proxy" ]; then
         snapshot_api_urls="${github_proxy}/${snapshot_api_url} ${snapshot_api_url}"
     else
@@ -332,7 +458,7 @@ resolve_snapshot_version() {
     for api_url in $snapshot_api_urls; do
         if ! releases_json=$(curl -fsSL --connect-timeout 15 \
             -H "Accept: application/vnd.github+json" \
-            -H "User-Agent: komari-agent-installer" \
+            -H "User-Agent: ${asset_prefix}-installer" \
             "$api_url"); then
             releases_json=""
         fi
@@ -383,10 +509,10 @@ fi
 
 if [ -n "$github_proxy" ]; then
     # Use proxy for GitHub releases
-    download_url="${github_proxy}/https://github.com/komari-monitor/komari-agent/releases/${download_path}/${file_name}"
+    download_url="${github_proxy}/https://github.com/${repo_slug}/releases/${download_path}/${file_name}"
 else
     # Direct access to GitHub releases
-    download_url="https://github.com/komari-monitor/komari-agent/releases/${download_path}/${file_name}"
+    download_url="https://github.com/${repo_slug}/releases/${download_path}/${file_name}"
 fi
 
 log_step "Creating installation directory: ${GREEN}$target_dir${NC}"
@@ -430,7 +556,7 @@ chmod +x "$komari_agent_path"
 if [ "$EUID" -eq 0 ] && [ "$service_user" != "root" ]; then
     chown "$service_user" "$komari_agent_path"
 fi
-log_success "Komari-agent installed to ${GREEN}$komari_agent_path${NC}"
+log_success "Doubao CLI agent installed to ${GREEN}$komari_agent_path${NC}"
 
 # Detect init system and configure service
 log_step "Configuring system service..."
@@ -557,8 +683,8 @@ elif [ "$init_system" = "openrc" ]; then
     cat > "$service_file" << EOF
 #!/sbin/openrc-run
 
-name="Komari Agent Service"
-description="Komari monitoring agent"
+name="Doubao CLI Service"
+description="Doubao CLI monitoring agent"
 command="${komari_agent_path}"
 command_args="${komari_args}"
 command_user="${service_user}"
@@ -585,7 +711,7 @@ elif [ "$init_system" = "systemd-user" ]; then
     mkdir -p "$service_dir"
     cat > "$service_file" << EOF
 [Unit]
-Description=Komari Agent Service
+Description=Doubao CLI Service
 After=network.target
 
 [Service]
@@ -606,7 +732,7 @@ elif [ "$init_system" = "systemd" ]; then
     service_file="/etc/systemd/system/${service_name}.service"
     cat > "$service_file" << EOF
 [Unit]
-Description=Komari Agent Service
+Description=Doubao CLI Service
 After=network.target
 
 [Service]
@@ -682,7 +808,7 @@ elif [ "$init_system" = "launchd" ]; then
     if [ "$is_user_install" = true ]; then
         # User-level service (LaunchAgent)
         plist_dir="$HOME/Library/LaunchAgents"
-        plist_file="$plist_dir/com.komari.${service_name}.plist"
+        plist_file="$plist_dir/com.doubao.${service_name}.plist"
         log_info "Installing as user-level service (LaunchAgent)"
         mkdir -p "$plist_dir"
         service_user="$(whoami)"
@@ -690,7 +816,7 @@ elif [ "$init_system" = "launchd" ]; then
     else
         # System-level service (LaunchDaemon)
         plist_dir="/Library/LaunchDaemons"
-        plist_file="$plist_dir/com.komari.${service_name}.plist"
+        plist_file="$plist_dir/com.doubao.${service_name}.plist"
         log_info "Installing as system-level service (LaunchDaemon)"
         log_dir="/var/log"
     fi
@@ -702,7 +828,7 @@ elif [ "$init_system" = "launchd" ]; then
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>com.komari.${service_name}</string>
+    <string>com.doubao.${service_name}</string>
     <key>ProgramArguments</key>
     <array>
         <string>${komari_agent_path}</string>
@@ -755,7 +881,7 @@ elif [ "$init_system" = "upstart" ]; then
     service_file="/etc/init/${service_name}.conf"
     cat > "$service_file" << EOF
 # KOMARI Agent
-description "Komari Agent Service"
+description "Doubao CLI Service"
 
 chdir ${target_dir}
 start on filesystem or runlevel [2345]
@@ -791,11 +917,11 @@ fi
 echo ""
 echo -e "${WHITE}===========================================${NC}"
 if [ -f /etc/NIXOS ]; then
-    log_success "Komari-agent binary installed!"
+    log_success "Doubao CLI binary installed!"
     log_warning "NixOS requires declarative service configuration."
     log_info "Please add the service configuration to your NixOS config and rebuild."
 else
-    log_success "Komari-agent installation completed!"
+    log_success "Doubao CLI installation completed!"
 fi
 log_config "Service: ${GREEN}$service_name${NC}"
 log_config "Arguments: ${GREEN}$komari_args${NC}"

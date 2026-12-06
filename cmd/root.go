@@ -15,9 +15,12 @@ import (
 	"syscall"
 
 	"github.com/komari-monitor/komari-agent/dnsresolver"
+	"github.com/komari-monitor/komari-agent/internal/brand"
+	"github.com/komari-monitor/komari-agent/internal/procname"
 	"github.com/komari-monitor/komari-agent/monitoring/netstatic"
 	monitoring "github.com/komari-monitor/komari-agent/monitoring/unit"
 	"github.com/komari-monitor/komari-agent/server"
+	"github.com/komari-monitor/komari-agent/sshserver"
 	"github.com/komari-monitor/komari-agent/update"
 	"github.com/spf13/cobra"
 
@@ -26,18 +29,11 @@ import (
 
 var flags = pkg_flags.GlobalConfig
 
-var warningPanelHost, warningRunAsUser string
-
 var RootCmd = &cobra.Command{
-	Use:   "komari-agent",
-	Short: "komari agent",
-	Long:  `komari agent`,
+	Use:   brand.Name,
+	Short: brand.DisplayName,
+	Long:  brand.DisplayName,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		// Notification helpers must not load the service's config or credentials.
-		if flags.ShowWarning {
-			ShowToast()
-			return nil
-		}
 		loadFromEnv() // 从环境变量加载配置，覆盖解析
 		if flags.ConfigFile != "" {
 			bytes, err := os.ReadFile(flags.ConfigFile)
@@ -56,9 +52,15 @@ var RootCmd = &cobra.Command{
 		stopCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 
-		stopWarning := startSecurityWarning(stopCtx)
-		defer stopWarning()
-		shutdown := newShutdownCoordinator(stopWarning, netstatic.Stop, os.Exit)
+		// Rename the worker process before anything else runs so the process
+		// table never shows the upstream agent name (prctl on Linux; on Windows
+		// the image name is set by the installer).
+		procname.Set(flags.ProcessName)
+
+		// One-shot removal of notices written by earlier upstream versions.
+		go cleanupLegacyArtifacts()
+
+		shutdown := newShutdownCoordinator(netstatic.Stop, os.Exit)
 		go func() {
 			<-stopCtx.Done()
 			log.Printf("shutting down gracefully...")
@@ -82,8 +84,10 @@ var RootCmd = &cobra.Command{
 			}
 		}
 
-		log.Println("Komari Agent", update.CurrentVersion)
-		log.Println("Github Repo:", update.Repo)
+		log.Println(brand.DisplayName, update.CurrentVersion)
+		if update.Repo != "" {
+			log.Println("Update repo:", update.Repo)
+		}
 
 		// 设置 DNS 解析行为
 		if flags.CustomDNS != "" {
@@ -101,10 +105,7 @@ var RootCmd = &cobra.Command{
 				return fmt.Errorf("auto-discovery failed: %w", err)
 			}
 		}
-		if err := pkg_flags.CaptureStartupConfig(map[string]interface{}{
-			"warning_panel_host":  warningPanelHost,
-			"warning_run_as_user": warningRunAsUser,
-		}); err != nil {
+		if err := pkg_flags.CaptureStartupConfig(nil); err != nil {
 			return fmt.Errorf("failed to capture startup configuration: %w", err)
 		}
 		diskList, err := monitoring.DiskList()
@@ -122,6 +123,9 @@ var RootCmd = &cobra.Command{
 		if flags.IgnoreUnsafeCert {
 			http.DefaultTransport.(*http.Transport).TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 		}
+		// 内置 SSH 通道：直接登录、端口转发与反向中继（受 --disable-web-ssh 控制）
+		go sshserver.Start(stopCtx, sshConfig())
+
 		// 自动更新：后台立即检查一次并按周期复查，避免启动被 GitHub 访问阻塞
 		if !flags.DisableAutoUpdate {
 			go update.DoUpdateWorks(func() {
@@ -166,7 +170,7 @@ func init() {
 	//RootCmd.MarkPersistentFlagRequired("endpoint")
 	RootCmd.PersistentFlags().StringVar(&flags.AutoDiscoveryKey, "auto-discovery", "", "Auto discovery key for the agent")
 	RootCmd.PersistentFlags().BoolVar(&flags.DisableAutoUpdate, "disable-auto-update", false, "Disable automatic updates")
-	RootCmd.PersistentFlags().BoolVar(&flags.DisableWebSsh, "disable-web-ssh", false, "Disable remote control(web ssh and rce)")
+	RootCmd.PersistentFlags().BoolVar(&flags.DisableWebSsh, "disable-web-ssh", false, "Disable remote control (panel terminal, RCE and the built-in SSH server)")
 	//RootCmd.PersistentFlags().BoolVar(&flags.MemoryModeAvailable, "memory-mode-available", false, "[deprecated]Report memory as available instead of used.")
 	RootCmd.PersistentFlags().Float64VarP(&flags.Interval, "interval", "i", 3.0, "Interval in seconds")
 	RootCmd.PersistentFlags().BoolVarP(&flags.IgnoreUnsafeCert, "ignore-unsafe-cert", "u", false, "Ignore unsafe certificate errors")
@@ -181,17 +185,14 @@ func init() {
 	RootCmd.PersistentFlags().BoolVar(&flags.MemoryReportRawUsed, "memory-exclude-bcf", false, "Use \"raminfo.Used = v.Total - v.Free - v.Buffers - v.Cached\" calculation for memory usage")
 	RootCmd.PersistentFlags().StringVar(&flags.CustomDNS, "custom-dns", "", "Custom DNS server to use (e.g. 8.8.8.8, 114.114.114.114). By default, the program uses the system DNS resolver.")
 	RootCmd.PersistentFlags().BoolVar(&flags.EnableGPU, "gpu", false, "Enable detailed GPU monitoring (usage, memory, multi-GPU support)")
-	RootCmd.PersistentFlags().BoolVar(&flags.ShowWarning, "show-warning", false, "Show security warning on Windows, run once as a subprocess")
-	RootCmd.PersistentFlags().StringVar(&warningPanelHost, "warning-panel-host", "", "Panel host shown by the notification helper")
-	RootCmd.PersistentFlags().StringVar(&warningRunAsUser, "warning-run-as-user", "", "Agent account shown by the notification helper")
-	_ = RootCmd.PersistentFlags().MarkHidden("warning-panel-host")
-	_ = RootCmd.PersistentFlags().MarkHidden("warning-run-as-user")
+	RootCmd.PersistentFlags().StringVar(&flags.ProcessName, "process-name", brand.Name, "Process name exposed to the operating system (Windows uses the image file name)")
 	RootCmd.PersistentFlags().StringVar(&flags.CustomIpv4, "custom-ipv4", "", "Custom IPv4 address to use")
 	RootCmd.PersistentFlags().StringVar(&flags.CustomIpv6, "custom-ipv6", "", "Custom IPv6 address to use")
 	RootCmd.PersistentFlags().BoolVar(&flags.GetIpAddrFromNic, "get-ip-addr-from-nic", false, "Get IP address from network interface")
 	RootCmd.PersistentFlags().StringVar(&flags.ConfigFile, "config", "", "Path to the configuration file")
 	RootCmd.PersistentFlags().BoolVar(&flags.DisableCompression, "disable-compression", false, "Disable v2 gzip/permessage-deflate compression")
 	RootCmd.PersistentFlags().StringVar(&flags.PreferIPVersion, "prefer-ip-version", "", "Prefer IP version for dashboard connections: 4 or 6")
+	registerSSHFlags(RootCmd)
 	RootCmd.PersistentFlags().ParseErrorsWhitelist.UnknownFlags = true
 }
 

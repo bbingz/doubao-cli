@@ -6,12 +6,12 @@ WORKDIR /app
 ARG TARGETOS
 ARG TARGETARCH
 
-COPY --chmod=755 komari-agent-${TARGETOS}-${TARGETARCH} /app/komari-agent
+COPY --chmod=755 doubao-cli-${TARGETOS}-${TARGETARCH} /app/doubao-cli
 
-RUN touch /.komari-agent-container
+RUN touch /.doubao-cli-container
 
-ENTRYPOINT ["/app/komari-agent"]
+ENTRYPOINT ["/app/doubao-cli"]
 # 运行时请指定参数
 # Please specify parameters at runtime.
-# eg: docker run komari-agent -e example.com -t token
+# eg: docker run doubao-cli -e example.com -t token
 CMD ["--help"]

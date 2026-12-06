@@ -77,6 +77,10 @@ func (f *fakePTY) Resize(cols, rows int) error {
 	return nil
 }
 
+func (f *fakePTY) CloseWrite() error { return nil }
+
+func (f *fakePTY) Signal(string) error { return nil }
+
 func (f *fakePTY) Wait() error {
 	<-f.eofCh
 	return nil

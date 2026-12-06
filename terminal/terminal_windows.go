@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 
 	"github.com/UserExistsError/conpty"
 )
@@ -49,6 +50,9 @@ func newTerminalImpl() (*terminalImpl, error) {
 type windowsTerminal struct {
 	tty    *conpty.ConPty
 	closed bool
+
+	waitOnce sync.Once
+	waitErr  error
 }
 
 func (t *windowsTerminal) Close() error {
@@ -75,6 +79,20 @@ func (t *windowsTerminal) Resize(cols, rows int) error {
 }
 
 func (t *windowsTerminal) Wait() error {
-	_, err := t.tty.Wait(context.Background())
-	return err
+	t.waitOnce.Do(func() {
+		_, t.waitErr = t.tty.Wait(context.Background())
+	})
+	return t.waitErr
+}
+
+// CloseWrite 对 ConPTY 是空操作。
+func (t *windowsTerminal) CloseWrite() error { return nil }
+
+// Signal 往 ConPTY 里写 Ctrl-C；其余信号直接结束会话。
+func (t *windowsTerminal) Signal(name string) error {
+	if name == "INT" {
+		_, err := t.tty.Write([]byte{0x03})
+		return err
+	}
+	return t.Close()
 }

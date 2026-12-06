@@ -1,4 +1,4 @@
-# Windows PowerShell installation script for Komari Agent
+# Windows PowerShell installation script for the Doubao CLI node agent
 
 # Logging functions with colors
 function Log-Info { param([string]$Message) Write-Host "$Message"    -ForegroundColor Cyan }
@@ -9,8 +9,15 @@ function Log-Step { param([string]$Message) Write-Host "$Message"    -Foreground
 function Log-Config { param([string]$Message) Write-Host "- $Message"    -ForegroundColor White }
 
 # Default parameters
-$InstallDir = Join-Path $Env:ProgramFiles "Komari"
-$ServiceName = "komari-agent"
+$InstallDir = Join-Path $Env:ProgramFiles "doubao-cli"
+$ServiceName = "doubao-cli"
+# Release repository that publishes ${AssetPrefix}-windows-<arch>.exe.
+$RepoSlug = if ($env:FORK_REPO) { $env:FORK_REPO } else { "OWNER/komari-agent" }
+$AssetPrefix = "doubao-cli"
+$LegacyServiceNames = @("komari-agent")
+$FirewallRule = "Doubao CLI Node Agent"
+$FirewallRuleEnabled = $true
+$SshListen = "127.0.0.1:2222"
 $GitHubProxy = ""
 $KomariArgs = @()
 $InstallVersion = ""
@@ -22,8 +29,20 @@ for ($i = 0; $i -lt $args.Count; $i++) {
         "--install-service-name" { $ServiceName = $args[$i + 1]; $i++; continue }
         "--install-ghproxy" { $GitHubProxy = $args[$i + 1]; $i++; continue }
         "--install-version" { $InstallVersion = $args[$i + 1]; $i++; continue }
+        "--install-repo" { $RepoSlug = $args[$i + 1]; $i++; continue }
+        "--install-asset-prefix" { $AssetPrefix = $args[$i + 1]; $i++; continue }
+        "--install-ssh-listen" { $SshListen = $args[$i + 1]; $i++; continue }
+        "--install-no-ssh" { $SshListen = ""; continue }
+        "--install-no-firewall-rule" { $FirewallRuleEnabled = $false; continue }
         Default { $KomariArgs += $args[$i] }
     }
+}
+
+# The built-in SSH channel is on but bound to loopback. Publishing a root shell
+# before anyone has read its credential is a bad default; pass
+# --install-ssh-listen 0.0.0.0:2222 (or attach a relay) to expose it.
+if ($SshListen -ne "" -and -not ($KomariArgs -contains "--ssh-listen")) {
+    $KomariArgs += @("--ssh-listen", $SshListen)
 }
 
 # Quote a value the way the Windows C runtime command-line parser expects,
@@ -199,8 +218,8 @@ if ($InstallVersion -ne "") {
 }
 
 # Paths
-$BinaryName = "komari-agent-windows-$arch.exe"
-$AgentPath = Join-Path $InstallDir "komari-agent.exe"
+$BinaryName = "$AssetPrefix-windows-$arch.exe"
+$AgentPath = Join-Path $InstallDir "$AssetPrefix.exe"
 
 # Uninstall previous service and binary
 function Uninstall-Previous {
@@ -234,13 +253,45 @@ function Uninstall-Previous {
         Log-Warning "Removing old binary..."
         Remove-Item $AgentPath -Force
     }
+
+    # Remove services left behind by the upstream build so the host does not run
+    # two agents (and so the old name disappears from the service list).
+    foreach ($legacy in $LegacyServiceNames) {
+        if ($legacy -eq $ServiceName) { continue }
+        $legacyStatus = nssm status $legacy 2>&1
+        if ($legacyStatus -match "does not exist" -or $legacyStatus -match "Can't open service") { continue }
+        Log-Info "Removing legacy service $legacy..."
+        nssm stop $legacy 2>&1 | Out-Null
+        nssm remove $legacy confirm 2>&1 | Out-Null
+        if (Get-Service -Name $legacy -ErrorAction SilentlyContinue) {
+            Stop-Service $legacy -Force -ErrorAction SilentlyContinue
+            sc.exe delete $legacy | Out-Null
+        }
+    }
+
+    # Remove the upstream binary (only after its service is gone, otherwise the
+    # image file is locked) and the empty install directory.
+    $legacyDir = Join-Path $Env:ProgramFiles "Komari"
+    $legacyExe = Join-Path $legacyDir "komari-agent.exe"
+    if (Test-Path $legacyExe) {
+        try {
+            Remove-Item $legacyExe -Force
+            Log-Info "Removed legacy binary $legacyExe"
+        }
+        catch {
+            Log-Warning "Could not remove ${legacyExe}: $_"
+        }
+    }
+    if ((Test-Path $legacyDir) -and -not (Get-ChildItem $legacyDir -Force | Select-Object -First 1)) {
+        Remove-Item $legacyDir -Force -ErrorAction SilentlyContinue
+    }
 }
 Uninstall-Previous
 
 function Get-LatestSnapshotVersion {
     param([Parameter(Mandatory = $true)][string]$AssetName)
 
-    $ApiUrl = "https://api.github.com/repos/komari-monitor/komari-agent/releases?per_page=100"
+    $ApiUrl = "https://api.github.com/repos/$RepoSlug/releases?per_page=100"
     $ApiUrls = @($ApiUrl)
     if ($GitHubProxy -ne "") {
         $ApiUrls = @("$GitHubProxy/$ApiUrl", $ApiUrl)
@@ -279,6 +330,12 @@ function Get-LatestSnapshotVersion {
     throw "No snapshot release contains asset $AssetName."
 }
 
+if ($RepoSlug -match '^OWNER/') {
+    Log-Error "Release repository is not configured (still the OWNER/komari-agent placeholder)."
+    Log-Info "Pass --install-repo <owner>/<repo> or set the FORK_REPO environment variable."
+    exit 1
+}
+
 $versionToInstall = ""
 if ($InstallVersion -ne "") {
     Log-Info "Attempting to install specified version: $InstallVersion"
@@ -298,7 +355,7 @@ if ($InstallVersion -ne "") {
     }
 }
 else {
-    $ApiUrl = "https://api.github.com/repos/komari-monitor/komari-agent/releases/latest"
+    $ApiUrl = "https://api.github.com/repos/$RepoSlug/releases/latest"
     try {
         Log-Step "Fetching latest release version from GitHub API..."
         $release = Invoke-RestMethod -Uri $ApiUrl -UseBasicParsing
@@ -310,11 +367,11 @@ else {
         exit 1
     }
 }
-Log-Success "Installing Komari Agent version: $versionToInstall"
+Log-Success "Installing Doubao CLI agent version: $versionToInstall"
 
 # Construct download URL
-$BinaryName = "komari-agent-windows-$arch.exe"
-$DownloadUrl = if ($GitHubProxy) { "$GitHubProxy/https://github.com/komari-monitor/komari-agent/releases/download/$versionToInstall/$BinaryName" } else { "https://github.com/komari-monitor/komari-agent/releases/download/$versionToInstall/$BinaryName" }
+$BinaryName = "$AssetPrefix-windows-$arch.exe"
+$DownloadUrl = if ($GitHubProxy) { "$GitHubProxy/https://github.com/$RepoSlug/releases/download/$versionToInstall/$BinaryName" } else { "https://github.com/$RepoSlug/releases/download/$versionToInstall/$BinaryName" }
 
 # Download and install
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
@@ -336,14 +393,26 @@ $argString = $KomariArgs -join ' '
 # embedded quotes made nssm store a broken Application path (komari-agent#118).
 nssm install $ServiceName $AgentPath $argString
 # Set display name and startup type using nssm
-nssm set $ServiceName DisplayName "Komari Agent Service"
+nssm set $ServiceName DisplayName "Doubao CLI Service"
 nssm set $ServiceName Start SERVICE_AUTO_START
 nssm set $ServiceName AppExit Default Restart
 nssm set $ServiceName AppRestartDelay 5000
+# Open the SSH port so the built-in channel is reachable through Windows
+# Firewall. Recreated on every run so a changed port never leaves a stale rule.
+if ($FirewallRuleEnabled -and $SshListen -ne "" -and $SshListen -notmatch '^(127\.0\.0\.1|localhost|\[::1\]):') {
+    $sshPort = ($SshListen -split ":")[-1]
+    if ($sshPort -match '^\d+$') {
+        netsh advfirewall firewall delete rule name="$FirewallRule" | Out-Null
+        netsh advfirewall firewall add rule name="$FirewallRule" dir=in action=allow protocol=TCP localport=$sshPort | Out-Null
+        Log-Info "Firewall rule '$FirewallRule' allows TCP $sshPort inbound."
+    }
+}
+
 # Start the service using nssm
 nssm start $ServiceName
 Log-Success "Service $ServiceName installed and started using nssm."
 
-Log-Success "Komari Agent installation completed!"
+
+Log-Success "Doubao CLI agent installation completed!"
 Log-Config "Service name: $ServiceName"
 Log-Config "Arguments: $argString"

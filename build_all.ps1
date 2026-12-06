@@ -18,6 +18,12 @@ $version = (git describe --tags --abbrev=0 2>$null)
 if (-not $version) { $version = 'dev' }
 $version = $version.Trim()
 
+# Release asset prefix and fork repo: auto-update looks for the same names.
+$AssetPrefix = if ($env:ASSET_PREFIX) { $env:ASSET_PREFIX } else { 'doubao-cli' }
+$ForkRepo = if ($env:FORK_REPO) { $env:FORK_REPO } else { '' }
+if (-not $ForkRepo) { Write-Host 'WARNING: FORK_REPO is empty; auto-update will be disabled in this build.' -ForegroundColor Yellow }
+$ldflags = "-s -w -X github.com/komari-monitor/komari-agent/update.CurrentVersion=$version -X github.com/komari-monitor/komari-agent/update.AssetPrefix=$AssetPrefix -X github.com/komari-monitor/komari-agent/update.Repo=$ForkRepo"
+
 # Check go exists
 if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
     Write-Host 'Go toolchain not found in PATH. Please install Go and try again.' -ForegroundColor $Red
@@ -37,7 +43,7 @@ foreach ($goos in $osList) {
 
         Write-Host "Building for $goos/$goarch..." -ForegroundColor $White
 
-        $binaryName = "komari-agent-$goos-$goarch"
+        $binaryName = "$AssetPrefix-$goos-$goarch"
         if ($goos -eq 'windows') { $binaryName = "$binaryName.exe" }
         $outPath = Join-Path $buildDir $binaryName
 
@@ -46,7 +52,7 @@ foreach ($goos in $osList) {
         $env:GOARCH = $goarch
         $env:CGO_ENABLED = '0'
 
-        & go build -trimpath -ldflags "-X github.com/komari-monitor/komari-agent/update.CurrentVersion=$version" -o "$outPath"
+        & go build -trimpath -ldflags $ldflags -o "$outPath"
         if ($LASTEXITCODE -ne 0) {
             Write-Host "Failed to build for $goos/$goarch" -ForegroundColor $Red
             $failedBuilds += "$goos/$goarch"

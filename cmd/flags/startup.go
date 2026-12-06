@@ -21,6 +21,10 @@ func CaptureStartupConfig(extra map[string]interface{}) error {
 	if err := json.Unmarshal(raw, &values); err != nil {
 		return err
 	}
+	// Secrets never leave the host: the panel only needs to know whether a
+	// credential is configured, not what it is.
+	delete(values, "ssh_password")
+	delete(values, "ssh_relay_password")
 	for key, value := range extra {
 		values[key] = value
 	}

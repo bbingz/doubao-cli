@@ -22,18 +22,27 @@ import (
 	"github.com/blang/semver"
 	goupdate "github.com/inconshreveable/go-update"
 	"github.com/komari-monitor/komari-agent/dnsresolver"
+	"github.com/komari-monitor/komari-agent/internal/brand"
 )
 
 var ErrRestartRequired = errors.New("update installed; restart required")
 
 var (
 	CurrentVersion string = "0.0.1"
-	Repo           string = "komari-monitor/komari-agent"
+	// Repo is empty in a stock build: auto-update stays off until a release
+	// repository is stamped in with -ldflags. That prevents this fork from
+	// silently updating itself back to the upstream binary.
+	Repo string = ""
+	// AssetPrefix is the release asset prefix this build looks for. A fork
+	// that publishes renamed binaries sets it with
+	// -ldflags "-X github.com/komari-monitor/komari-agent/update.AssetPrefix=doubao-cli"
+	// so auto-update keeps working.
+	AssetPrefix string = brand.Name
 )
 
 const (
 	snapshotVersionPrefix = "Snapshot-"
-	containerMarkerPath   = "/.komari-agent-container"
+	containerMarkerPath   = "/." + brand.Name + "-container"
 	githubAPIBaseURL      = "https://api.github.com"
 	maxReleaseAssetSize   = int64(128 << 20)
 )
@@ -206,7 +215,7 @@ func parseUpdateTarget(input string) (updateTarget, error) {
 }
 
 func expectedAssetName(goos, goarch string) string {
-	name := fmt.Sprintf("komari-agent-%s-%s", goos, goarch)
+	name := fmt.Sprintf("%s-%s-%s", AssetPrefix, goos, goarch)
 	if goos == "windows" {
 		name += ".exe"
 	}
@@ -353,7 +362,7 @@ func listGitHubReleases(owner, repo string) ([]githubRelease, error) {
 		}
 
 		req.Header.Set("Accept", "application/vnd.github+json")
-		req.Header.Set("User-Agent", "komari-agent")
+		req.Header.Set("User-Agent", brand.UserAgent)
 		if token := os.Getenv("GITHUB_TOKEN"); token != "" {
 			req.Header.Set("Authorization", "Bearer "+token)
 		}
@@ -425,7 +434,7 @@ func openAssetStream(client *http.Client, owner, repo string, asset githubReleas
 	if err != nil {
 		return nil, fmt.Errorf("failed to create asset download request: %w", err)
 	}
-	req.Header.Set("User-Agent", "komari-agent")
+	req.Header.Set("User-Agent", brand.UserAgent)
 	if token != "" {
 		// 重定向到对象存储时 Go 会自动剥离 Authorization 头，令牌不会外泄。
 		req.Header.Set("Accept", "application/octet-stream")
@@ -521,6 +530,10 @@ func installRelease(candidate releaseCandidate) error {
 // DoUpdateWorks 启动后立即检查一次升级，之后每 6 小时复查。
 // 安装成功需要重启时回调 onRestartRequired 并停止循环。
 func DoUpdateWorks(onRestartRequired func()) {
+	if Repo == "" {
+		log.Println("auto-update disabled: no release repository configured")
+		return
+	}
 	if runScheduledCheck(CheckAndUpdate, onRestartRequired) {
 		return
 	}

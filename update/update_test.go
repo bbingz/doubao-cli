@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"runtime"
 	"strings"
 	"testing"
@@ -14,6 +15,13 @@ import (
 
 	"github.com/blang/semver"
 )
+
+// TestMain gives the updater a repo slug: a stock build defaults Repo to empty
+// so auto-update stays off until a fork stamps its release repository in.
+func TestMain(m *testing.M) {
+	Repo = "komari-monitor/komari-agent"
+	os.Exit(m.Run())
+}
 
 // TestParseVersion 验证 parseVersion 能够解析各种版本号格式，包括带 v/V 前缀、预发布和构建元数据
 func TestParseVersion(t *testing.T) {
@@ -139,7 +147,7 @@ func TestSelectLatestStableRelease(t *testing.T) {
 		testRelease("v1.2.10", false, false, publishedAt, assetName),
 		testRelease("v1.2.11-beta.1", true, false, publishedAt.Add(2*time.Hour), assetName),
 		testRelease("v1.2.12", false, true, publishedAt.Add(3*time.Hour), assetName),
-		testRelease("v1.2.13", false, false, publishedAt.Add(4*time.Hour), "komari-agent-linux-arm64"),
+		testRelease("v1.2.13", false, false, publishedAt.Add(4*time.Hour), AssetPrefix+"-linux-arm64"),
 		testRelease("v1.2.9", false, false, publishedAt.Add(-time.Hour), assetName),
 	}
 
@@ -233,9 +241,9 @@ func TestExpectedAssetName(t *testing.T) {
 		goarch string
 		want   string
 	}{
-		{"linux", "amd64", "komari-agent-linux-amd64"},
-		{"darwin", "arm64", "komari-agent-darwin-arm64"},
-		{"windows", "amd64", "komari-agent-windows-amd64.exe"},
+		{"linux", "amd64", AssetPrefix + "-linux-amd64"},
+		{"darwin", "arm64", AssetPrefix + "-darwin-arm64"},
+		{"windows", "amd64", AssetPrefix + "-windows-amd64.exe"},
 	}
 
 	for _, tt := range tests {
@@ -247,14 +255,14 @@ func TestExpectedAssetName(t *testing.T) {
 }
 
 func TestSelectLatestSnapshotRelease(t *testing.T) {
-	assetName := "komari-agent-linux-amd64"
+	assetName := AssetPrefix + "-linux-amd64"
 	base := time.Date(2026, 7, 6, 12, 0, 0, 0, time.UTC)
 
 	releases := []githubRelease{
 		testRelease("v9.9.9", false, false, base.Add(5*time.Hour), assetName),
 		testRelease("Snapshot-2607061400", true, true, base.Add(4*time.Hour), assetName),
 		testRelease("beta-2607061500", true, false, base.Add(6*time.Hour), assetName),
-		testRelease("Snapshot-2607061600", true, false, base.Add(7*time.Hour), "komari-agent-linux-arm64"),
+		testRelease("Snapshot-2607061600", true, false, base.Add(7*time.Hour), AssetPrefix+"-linux-arm64"),
 		testRelease("Snapshot-2607061200", true, false, base, assetName),
 		testRelease("Snapshot-2607061300", true, false, base.Add(time.Hour), assetName),
 	}
@@ -272,7 +280,7 @@ func TestSelectLatestSnapshotRelease(t *testing.T) {
 }
 
 func TestSelectLatestSnapshotReleaseTieBreaksByTag(t *testing.T) {
-	assetName := "komari-agent-linux-amd64"
+	assetName := AssetPrefix + "-linux-amd64"
 	publishedAt := time.Date(2026, 7, 6, 12, 0, 0, 0, time.UTC)
 
 	releases := []githubRelease{
@@ -291,18 +299,18 @@ func TestSelectLatestSnapshotReleaseTieBreaksByTag(t *testing.T) {
 
 func TestSelectLatestSnapshotReleaseNoMatch(t *testing.T) {
 	releases := []githubRelease{
-		testRelease("v1.2.3", false, false, time.Now(), "komari-agent-linux-amd64"),
-		testRelease("Snapshot-2607061200", true, true, time.Now(), "komari-agent-linux-amd64"),
-		testRelease("Snapshot-2607061300", true, false, time.Now(), "komari-agent-linux-arm64"),
+		testRelease("v1.2.3", false, false, time.Now(), AssetPrefix+"-linux-amd64"),
+		testRelease("Snapshot-2607061200", true, true, time.Now(), AssetPrefix+"-linux-amd64"),
+		testRelease("Snapshot-2607061300", true, false, time.Now(), AssetPrefix+"-linux-arm64"),
 	}
 
-	if got, ok := selectLatestSnapshotRelease(releases, "komari-agent-linux-amd64", ""); ok {
+	if got, ok := selectLatestSnapshotRelease(releases, AssetPrefix+"-linux-amd64", ""); ok {
 		t.Fatalf("selectLatestSnapshotRelease() = %+v, want no candidate", got)
 	}
 }
 
 func TestSelectExactSnapshotRelease(t *testing.T) {
-	assetName := "komari-agent-linux-amd64"
+	assetName := AssetPrefix + "-linux-amd64"
 	releases := []githubRelease{
 		testRelease("Snapshot-2609231200", true, false, time.Date(2026, 9, 23, 12, 0, 0, 0, time.UTC), assetName),
 		testRelease("Snapshot-2609231300", true, false, time.Date(2026, 9, 23, 13, 0, 0, 0, time.UTC), assetName),
@@ -493,7 +501,7 @@ func TestVerifyAssetDigest(t *testing.T) {
 	sum := sha256.Sum256(data)
 	matching := "sha256:" + hex.EncodeToString(sum[:])
 
-	asset := githubReleaseAsset{Name: "komari-agent-linux-amd64", Digest: matching}
+	asset := githubReleaseAsset{Name: AssetPrefix + "-linux-amd64", Digest: matching}
 	if err := verifyAssetDigest(asset, data); err != nil {
 		t.Fatalf("verifyAssetDigest() with matching digest error = %v", err)
 	}

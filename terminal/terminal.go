@@ -36,6 +36,11 @@ type Terminal interface {
 	Write(p []byte) (int, error)
 	Resize(cols, rows int) error
 	Wait() error
+	// CloseWrite 关闭输入方向（SSH 客户端发完 stdin 时用）。PTY 只有一个
+	// 文件描述符，实现为空操作。
+	CloseWrite() error
+	// Signal 把 SSH 的 signal 请求转发给被控进程（INT/TERM/KILL/HUP/QUIT）。
+	Signal(name string) error
 }
 
 // terminalImpl 封装终端和平台特定逻辑

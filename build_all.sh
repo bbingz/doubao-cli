@@ -16,6 +16,14 @@ mkdir -p ./build
 # 获取当前版本
 VERSION=$(git describe --tags --abbrev=0 2>/dev/null || echo "dev")
 
+# 发布产物前缀与仓库：fork 用同名产物发布，自动更新才不会断
+ASSET_PREFIX="${ASSET_PREFIX:-doubao-cli}"
+FORK_REPO="${FORK_REPO:-}"
+if [ -z "$FORK_REPO" ]; then
+  echo "WARNING: FORK_REPO is empty; auto-update will be disabled in this build."
+fi
+LDFLAGS="-s -w -X github.com/komari-monitor/komari-agent/update.CurrentVersion=${VERSION} -X github.com/komari-monitor/komari-agent/update.AssetPrefix=${ASSET_PREFIX} -X github.com/komari-monitor/komari-agent/update.Repo=${FORK_REPO}"
+
 # 初始化失败列表
 FAILED_BUILDS=()
 
@@ -32,13 +40,13 @@ for GOOS in "${OS_LIST[@]}"; do
     echo -e "Building for $GOOS/$GOARCH..."
 
     # 设置输出二进制文件名
-    BINARY_NAME="komari-agent-${GOOS}-${GOARCH}"
+    BINARY_NAME="${ASSET_PREFIX}-${GOOS}-${GOARCH}"
     if [ "$GOOS" = "windows" ]; then
       BINARY_NAME="${BINARY_NAME}.exe"
     fi
 
     # 构建二进制文件
-    env GOOS=$GOOS GOARCH=$GOARCH CGO_ENABLED=0 go build -trimpath -ldflags="-X github.com/komari-monitor/komari-agent/update.CurrentVersion=${VERSION}" -o "./build/$BINARY_NAME"
+    env GOOS=$GOOS GOARCH=$GOARCH CGO_ENABLED=0 go build -trimpath -ldflags="$LDFLAGS" -o "./build/$BINARY_NAME"
 
     if [ $? -ne 0 ]; then
       echo -e "${RED}Failed to build for $GOOS/$GOARCH${NC}"

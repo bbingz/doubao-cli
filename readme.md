@@ -1,4 +1,6 @@
-# komari-agent
+# doubao-cli (Komari agent fork)
+
+内部 fork，二进制/服务名为 `doubao-cli`。改造点、构建方式与内置 SSH 通道见 [FORK.md](FORK.md)。
 
 ## 配置方式
 
@@ -7,7 +9,7 @@ agent 参数可以通过命令行参数、环境变量或 JSON 配置文件传�
 最小启动示例：
 
 ```bash
-./komari-agent --endpoint "https://example.com" --token "your-token"
+./doubao-cli --endpoint "https://example.com" --token "your-token"
 ```
 
 使用环境变量：
@@ -15,13 +17,13 @@ agent 参数可以通过命令行参数、环境变量或 JSON 配置文件传�
 ```bash
 export AGENT_ENDPOINT="https://example.com"
 export AGENT_TOKEN="your-token"
-./komari-agent
+./doubao-cli
 ```
 
 使用 JSON 配置文件：
 
 ```bash
-./komari-agent --config ./config.json
+./doubao-cli --config ./config.json
 ```
 
 `config.json` 示例：
@@ -64,7 +66,7 @@ export AGENT_TOKEN="your-token"
 完整参数可运行：
 
 ```bash
-./komari-agent --help
+./doubao-cli --help
 ```
 
 详见 `cmd/flags/flags.go` 及 `cmd/root.go`
