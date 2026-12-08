@@ -200,7 +200,9 @@ if (-not $nssmCmd) {
     $TempNssmZipPath = Join-Path $env:TEMP "nssm-$NssmVersion.zip"
     $TempExtractDir = Join-Path $env:TEMP "nssm_extract_temp"
 
-    $NssmMirror = "https://github.com/$RepoSlug/releases/download/assets/nssm-$NssmVersion.zip"
+    # Served straight from the repository: a release would be picked up by the
+    # "release published" workflow, which builds and attaches agent binaries.
+    $NssmMirror = "https://raw.githubusercontent.com/$RepoSlug/refs/heads/main/assets/nssm-$NssmVersion.zip"
     $NssmSources = @()
     if ($GitHubProxy -ne "") { $NssmSources += "$GitHubProxy/$NssmMirror" }
     $NssmSources += $NssmMirror
@@ -431,6 +433,20 @@ else {
     try {
         Log-Step "Fetching latest release version from GitHub API..."
         $release = Invoke-RestMethod -Uri $ApiUrl -UseBasicParsing
+        if (-not (@($release.assets.name) -contains $BinaryName)) {
+            # A stray release (helper assets, docs, ...) can become "latest"
+            # without carrying agent binaries; pick the newest one that does.
+            Log-Warning "Release $($release.tag_name) has no $BinaryName; searching releases for the newest match."
+            $all = Invoke-RestMethod -Uri "https://api.github.com/repos/$RepoSlug/releases?per_page=100" -UseBasicParsing
+            $release = $all |
+                Where-Object { -not $_.draft -and -not $_.prerelease -and (@($_.assets.name) -contains $BinaryName) } |
+                Sort-Object -Property @{ Expression = { [datetime]$_.published_at }; Descending = $true } |
+                Select-Object -First 1
+            if (-not $release) {
+                Log-Error "No published release contains $BinaryName."
+                exit 1
+            }
+        }
         $versionToInstall = $release.tag_name
         Log-Success "Latest version fetched: $versionToInstall"
     }
