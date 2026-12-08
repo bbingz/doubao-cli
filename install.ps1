@@ -8,6 +8,15 @@ function Log-Error { param([string]$Message) Write-Host "[ERROR] $Message"    -F
 function Log-Step { param([string]$Message) Write-Host "$Message"    -ForegroundColor Magenta }
 function Log-Config { param([string]$Message) Write-Host "- $Message"    -ForegroundColor White }
 
+# Old PowerShell defaults to TLS 1.0, which GitHub and nssm.cc reject. Push it
+# to TLS 1.2 once for every web request this script makes.
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+}
+catch {
+    Log-Warning "Could not force TLS 1.2: $_"
+}
+
 # Default parameters
 $InstallDir = Join-Path $Env:ProgramFiles "doubao-cli"
 $ServiceName = "doubao-cli"
@@ -173,64 +182,90 @@ if (-not $nssmCmd) {
     }
 }
 
-# If still no usable nssm command, proceed to download
+# If still no usable nssm command, reuse a copy from an earlier install, then
+# download it. nssm.cc is unreliable (it has answered 503 and dropped TLS
+# handshakes), so the fork's release hosts a mirror of nssm 2.24.
 if (-not $nssmCmd) {
-    Log-Info "nssm not found or not usable. Attempting to download to $InstallDir..."
+    $legacyNssm = Join-Path (Join-Path $Env:ProgramFiles "Komari") "nssm.exe"
+    if (Test-Path $legacyNssm) {
+        Log-Info "Reusing nssm from a previous install: $legacyNssm"
+        Copy-Item -Path $legacyNssm -Destination $nssmExeToUse -Force
+        $env:Path = "$($InstallDir);$($env:Path)"
+        $nssmCmd = Get-Command nssm -ErrorAction SilentlyContinue
+    }
+}
+
+if (-not $nssmCmd) {
     $NssmVersion = "2.24"
-    $NssmZipUrl = "https://nssm.cc/release/nssm-$NssmVersion.zip"
     $TempNssmZipPath = Join-Path $env:TEMP "nssm-$NssmVersion.zip"
     $TempExtractDir = Join-Path $env:TEMP "nssm_extract_temp"
 
-    try {
-        Log-Info "Downloading nssm from $NssmZipUrl..."
-        Invoke-WebRequest -Uri $NssmZipUrl -OutFile $TempNssmZipPath -UseBasicParsing
+    $NssmMirror = "https://github.com/$RepoSlug/releases/download/assets/nssm-$NssmVersion.zip"
+    $NssmSources = @()
+    if ($GitHubProxy -ne "") { $NssmSources += "$GitHubProxy/$NssmMirror" }
+    $NssmSources += $NssmMirror
+    # GitHub is blocked or flaky on some networks; the same public proxy the
+    # documentation recommends is tried automatically, then the upstream site.
+    $NssmSources += "https://gh-proxy.com/$NssmMirror"
+    $NssmSources += "https://ghproxy.net/$NssmMirror"
+    $NssmSources += "https://nssm.cc/release/nssm-$NssmVersion.zip"
 
-        if (Test-Path $TempExtractDir) { Remove-Item -Recurse -Force $TempExtractDir }
-        New-Item -ItemType Directory -Path $TempExtractDir -Force | Out-Null
-        Expand-Archive -Path $TempNssmZipPath -DestinationPath $TempExtractDir -Force
-        
-        $NssmSourceDirInsideZip = "nssm-$NssmVersion" # Used for Get-ChildItem search path
-        # The path part within the extracted nssm folder, e.g., "nssm-2.24\win32"
-        # 'win32' nssm is used for both 'amd64' and 'arm64' PowerShell architectures.
-        $NssmArchSubDir = Join-Path "nssm-$NssmVersion" "win32"
-        $NssmSourceExePath = Join-Path (Join-Path $TempExtractDir $NssmArchSubDir) "nssm.exe"
-
-        if (-not (Test-Path $NssmSourceExePath)) {
-            Log-Error "Could not find nssm.exe at expected path: $NssmSourceExePath after extraction."
-            # Fallback search for nssm.exe within the extracted directory
-            $foundNssmFallback = Get-ChildItem -Path $TempExtractDir -Recurse -Filter "nssm.exe" | 
-            Where-Object { $_.FullName -like "*$NssmArchSubDir\nssm.exe" } | 
-            Select-Object -First 1
-            if ($foundNssmFallback) {
-                Log-Warning "Found nssm.exe at $($foundNssmFallback.FullName) using fallback search. Using this."
-                $NssmSourceExePath = $foundNssmFallback.FullName
+    $nssmReady = $false
+    foreach ($NssmZipUrl in $NssmSources) {
+        try {
+            Log-Info "Downloading nssm from $NssmZipUrl..."
+            if (Test-Path $TempNssmZipPath) { Remove-Item $TempNssmZipPath -Force -ErrorAction SilentlyContinue }
+            $downloaded = $false
+            for ($attempt = 1; $attempt -le 2; $attempt++) {
+                try {
+                    Invoke-WebRequest -Uri $NssmZipUrl -OutFile $TempNssmZipPath -UseBasicParsing
+                    $downloaded = $true
+                    break
+                }
+                catch {
+                    if ($attempt -eq 2) { throw }
+                    Start-Sleep -Seconds 2
+                }
             }
-            else {
-                Log-Error "nssm.exe ($NssmArchSubDir) still not found in $TempExtractDir. Please install nssm manually (from https://nssm.cc) and ensure it's in your PATH."
-                exit 1
-            }
-        }
-        
-        Copy-Item -Path $NssmSourceExePath -Destination $nssmExeToUse -Force
 
-        $env:Path = "$($InstallDir);$($env:Path)"
-        $nssmCmd = Get-Command nssm -ErrorAction SilentlyContinue # Re-check after adding to PATH
-        if ($nssmCmd) {
-            Log-Success "Downloaded nssm is now configured and available in PATH."
+            if (Test-Path $TempExtractDir) { Remove-Item -Recurse -Force $TempExtractDir }
+            New-Item -ItemType Directory -Path $TempExtractDir -Force | Out-Null
+            Expand-Archive -Path $TempNssmZipPath -DestinationPath $TempExtractDir -Force
+
+            $NssmArchSubDir = Join-Path "nssm-$NssmVersion" "win32"
+            $NssmSourceExePath = Join-Path (Join-Path $TempExtractDir $NssmArchSubDir) "nssm.exe"
+            if (-not (Test-Path $NssmSourceExePath)) {
+                $found = Get-ChildItem -Path $TempExtractDir -Recurse -Filter "nssm.exe" | Select-Object -First 1
+                if ($found) { $NssmSourceExePath = $found.FullName }
+            }
+            if (-not (Test-Path $NssmSourceExePath)) {
+                throw "the archive does not contain nssm.exe"
+            }
+
+            Copy-Item -Path $NssmSourceExePath -Destination $nssmExeToUse -Force
+            $env:Path = "$($InstallDir);$($env:Path)"
+            $nssmCmd = Get-Command nssm -ErrorAction SilentlyContinue
+            if (-not $nssmCmd) {
+                throw "nssm.exe was copied to $nssmExeToUse but cannot be executed"
+            }
+            $nssmReady = $true
+            Log-Success "nssm $NssmVersion configured from $NssmZipUrl"
+            break
         }
-        else {
-            Log-Error "Failed to configure downloaded nssm in PATH from $nssmExeToUse. Please ensure $InstallDir is in your system PATH or nssm is installed globally."
-            exit 1
+        catch {
+            Log-Warning "nssm source failed ($NssmZipUrl): $($_.Exception.Message)"
+        }
+        finally {
+            if (Test-Path $TempNssmZipPath) { Remove-Item $TempNssmZipPath -Force -ErrorAction SilentlyContinue }
+            if (Test-Path $TempExtractDir) { Remove-Item $TempExtractDir -Recurse -Force -ErrorAction SilentlyContinue }
         }
     }
-    catch {
-        Log-Error "Failed to download or configure nssm: $_"
-        Log-Error "Please install nssm manually from https://nssm.cc and ensure nssm.exe is in your PATH."
+
+    if (-not $nssmReady) {
+        Log-Error "Could not obtain nssm.exe from any source."
+        Log-Error "Recovery: copy nssm.exe 2.24 into $InstallDir (or anywhere in PATH) and run this script again."
+        Log-Error "Nothing was installed: no service was created. config.json is already in place."
         exit 1
-    }
-    finally {
-        if (Test-Path $TempNssmZipPath) { Remove-Item $TempNssmZipPath -Force -ErrorAction SilentlyContinue }
-        if (Test-Path $TempExtractDir) { Remove-Item $TempExtractDir -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }
 
