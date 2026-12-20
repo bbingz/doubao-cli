@@ -10,6 +10,7 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -24,9 +25,9 @@ import (
 )
 
 var (
-	v2AckMu       sync.Mutex
-	v2AckEventIDs []string
-	v2SeenEvents  = make(map[string]time.Time)
+	v2AckMu        sync.Mutex
+	v2AckEventIDs  []string
+	v2SeenEvents   = make(map[string]time.Time)
 	terminalDialMu sync.Mutex
 	terminalDials  = make(map[string]struct{})
 )
@@ -35,6 +36,15 @@ const (
 	v2SeenEventTTL   = 10 * time.Minute
 	v2SeenEventLimit = 4096
 )
+
+// minPositiveInterval 将定时器间隔钳制为至少 1（单位由调用方决定：秒或分钟），
+// 避免配置为 0 或负数时 time.NewTicker / time.NewTimer 对非正 Duration panic。
+func minPositiveInterval(v int) int {
+	if v <= 0 {
+		return 1
+	}
+	return v
+}
 
 func EstablishWebSocketConnection(onRestartRequired func()) {
 	var conn *ws.SafeConn
@@ -150,7 +160,7 @@ func runPostFallback(websocketEndpoint string, interval float64, onRestartRequir
 
 	reportTicker := time.NewTicker(time.Duration(interval * float64(time.Second)))
 	defer reportTicker.Stop()
-	reconnectTicker := time.NewTicker(time.Duration(flags.ReconnectInterval) * time.Second)
+	reconnectTicker := time.NewTicker(time.Duration(minPositiveInterval(flags.ReconnectInterval)) * time.Second)
 	defer reconnectTicker.Stop()
 
 	for {
@@ -194,7 +204,7 @@ func runV2PullLoop(ctx context.Context, onRestartRequired func()) {
 				return
 			}
 			log.Println("Failed to POST v2 pull:", err)
-			timer := time.NewTimer(time.Duration(flags.ReconnectInterval) * time.Second)
+			timer := time.NewTimer(time.Duration(minPositiveInterval(flags.ReconnectInterval)) * time.Second)
 			select {
 			case <-ctx.Done():
 				timer.Stop()
@@ -397,10 +407,22 @@ func processV2Event(conn *ws.SafeConn, method string, params interface{}, eventI
 		}
 	case v2.MethodAgentTerminal:
 		var p struct {
-			RequestID string `json:"request_id"`
+			RequestID        string `json:"request_id"`
+			ShellIntegration *bool  `json:"shell_integration,omitempty"`
+			RetentionSeconds int    `json:"retention_seconds,omitempty"`
 		}
 		if err := v2.BindParams(params, &p); err == nil {
-			go establishTerminalConnection(flags.Token, p.RequestID, flags.Endpoint)
+			// 空 request_id 会绕过 terminalDials 去重且无法定位会话，拒绝以防 DoS。
+			if strings.TrimSpace(p.RequestID) == "" {
+				log.Print("bad v2 terminal params: empty request_id")
+				return false
+			}
+			shellIntegration := true
+			if p.ShellIntegration != nil {
+				shellIntegration = *p.ShellIntegration
+			}
+			retention := parseTerminalRetentionSeconds(p.RetentionSeconds)
+			go establishTerminalConnectionWithRetention(flags.Token, p.RequestID, flags.Endpoint, shellIntegration, retention)
 			return true
 		} else {
 			log.Printf("bad v2 terminal params: %v", err)
@@ -439,24 +461,50 @@ func processV2Event(conn *ws.SafeConn, method string, params interface{}, eventI
 
 // connectWebSocket attempts to establish a WebSocket connection and upload basic info
 
+const defaultTerminalRetryWindow = 30 * time.Minute
+
+func parseTerminalRetentionSeconds(seconds int) time.Duration {
+	if seconds <= 0 {
+		return 0
+	}
+	d := time.Duration(seconds) * time.Second
+	if d < 10*time.Second {
+		return 10 * time.Second
+	}
+	if d > 24*time.Hour {
+		return 24 * time.Hour
+	}
+	return d
+}
+
 // establishTerminalConnection 建立终端连接并使用terminal包处理终端操作
 func establishTerminalConnection(token, id, endpoint string) {
-	if id != "" {
-		terminalDialMu.Lock()
-		if _, active := terminalDials[id]; active {
-			terminalDialMu.Unlock()
-			return
-		}
-		terminalDials[id] = struct{}{}
-		terminalDialMu.Unlock()
-		defer func() {
-			terminalDialMu.Lock()
-			delete(terminalDials, id)
-			terminalDialMu.Unlock()
-		}()
-	}
+	establishTerminalConnectionWithRetention(token, id, endpoint, true, 0)
+}
 
-	endpoint = strings.TrimSuffix(endpoint, "/") + "/api/clients/terminal?token=" + token + "&id=" + id
+func establishTerminalConnectionWithOptions(token, id, endpoint string, shellIntegration bool) {
+	establishTerminalConnectionWithRetention(token, id, endpoint, shellIntegration, 0)
+}
+
+func establishTerminalConnectionWithRetention(token, id, endpoint string, shellIntegration bool, retention time.Duration) {
+	// 空 request_id 无法定位会话且会绕过拨号去重，直接拒绝。
+	if strings.TrimSpace(id) == "" {
+		return
+	}
+	terminalDialMu.Lock()
+	if _, active := terminalDials[id]; active {
+		terminalDialMu.Unlock()
+		return
+	}
+	terminalDials[id] = struct{}{}
+	terminalDialMu.Unlock()
+	defer func() {
+		terminalDialMu.Lock()
+		delete(terminalDials, id)
+		terminalDialMu.Unlock()
+	}()
+
+	endpoint = strings.TrimSuffix(endpoint, "/") + "/api/clients/terminal?token=" + token + "&id=" + url.QueryEscape(id)
 	endpoint = "ws" + strings.TrimPrefix(endpoint, "http")
 
 	// 转换中文域名为 ASCII 兼容编码
@@ -467,7 +515,10 @@ func establishTerminalConnection(token, id, endpoint string) {
 	}
 
 	// 会话保留期间持续重试，避免一次临时网络失败让终端请求永久丢失。
-	const retryWindow = 5 * time.Minute
+	retryWindow := defaultTerminalRetryWindow
+	if retention > 0 {
+		retryWindow = retention
+	}
 	deadline := time.Now().Add(retryWindow)
 	established := false
 	for time.Now().Before(deadline) {
@@ -480,6 +531,10 @@ func establishTerminalConnection(token, id, endpoint string) {
 			if resp != nil && isTerminalPermanentReject(resp.StatusCode) {
 				log.Printf("Terminal session %s rejected by server (%s), closing local session", id, resp.Status)
 				terminal.CloseSession(id)
+				return
+			}
+			if flags.DisableWebSsh {
+				// 远程控制已禁用：首个拨号失败即退出，绝不进入 5 分钟重试风暴。
 				return
 			}
 			if established && !terminal.HasSession(id) {
@@ -496,12 +551,23 @@ func establishTerminalConnection(token, id, endpoint string) {
 			continue
 		}
 
+		if flags.DisableWebSsh {
+			// 远程控制已禁用：至多单次拨号交付 terminate 后立刻退出，
+			// 绝不进入循环重试；非 101 状态由上层 err 分支处理。
+			terminal.StartTerminal(conn, id)
+			_ = conn.Close()
+			return
+		}
+
 		var retry bool
 		if established {
 			retry = terminal.ReattachTerminal(conn, id)
 		} else {
 			established = true
-			retry = terminal.StartTerminal(conn, id)
+			retry = terminal.StartTerminalWithOptions(conn, id, terminal.StartOptions{
+				ShellIntegration: shellIntegration,
+				Retention:        retention,
+			})
 		}
 		_ = conn.Close()
 		if !retry {

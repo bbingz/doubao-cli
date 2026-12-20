@@ -15,10 +15,11 @@ var flags = pkg_flags.GlobalConfig
 var (
 	configMu sync.RWMutex
 	// 与 Server 端会话保留窗口对齐，网络恢复后同一会话可重新附着。
-	disconnectedRetention = 5 * time.Minute
+	disconnectedRetention = 30 * time.Minute
 	terminalPingInterval  = 30 * time.Second
 	terminalReadWait      = 75 * time.Second
 	terminalWriteWait     = 10 * time.Second
+	terminalMetaInterval  = 1500 * time.Millisecond
 
 	errSessionGone = errors.New("terminal session no longer exists")
 )
@@ -27,6 +28,21 @@ func getTerminalTiming() (retention, pingInterval, readWait, writeWait time.Dura
 	configMu.RLock()
 	defer configMu.RUnlock()
 	return disconnectedRetention, terminalPingInterval, terminalReadWait, terminalWriteWait
+}
+
+func getTerminalMetaInterval() time.Duration {
+	configMu.RLock()
+	defer configMu.RUnlock()
+	if terminalMetaInterval <= 0 {
+		return 1500 * time.Millisecond
+	}
+	return terminalMetaInterval
+}
+
+// StartOptions 控制新建 PTY 会话的启动选项。
+type StartOptions struct {
+	ShellIntegration bool
+	Retention        time.Duration
 }
 
 // Terminal 接口定义平台特定的终端操作
@@ -43,16 +59,24 @@ type Terminal interface {
 	Signal(name string) error
 }
 
+type metaInspector interface {
+	InspectMeta() TerminalMeta
+}
+
 // terminalImpl 封装终端和平台特定逻辑
 type terminalImpl struct {
-	shell      string
-	workingDir string
-	term       Terminal
+	shell            string
+	cmdline          string
+	workingDir       string
+	shellIntegration bool
+	term             Terminal
 }
 
 type terminalSession struct {
-	id   string
-	term Terminal
+	id        string
+	term      Terminal
+	baseMeta  TerminalMeta
+	retention time.Duration
 
 	mu              sync.Mutex
 	writeMu         sync.Mutex
@@ -62,6 +86,10 @@ type terminalSession struct {
 	timerDeadline   time.Time
 	browserDetached bool
 	removed         bool
+
+	metaStop   chan struct{}
+	metaNotify chan struct{}
+	metaForce  bool
 }
 
 var (
@@ -72,16 +100,22 @@ var (
 // StartTerminal keeps a PTY alive briefly after its WebSocket drops. A new
 // connection with the same request ID reattaches the existing shell.
 func StartTerminal(conn *websocket.Conn, requestID string) bool {
-	return startTerminal(conn, requestID, true)
+	return StartTerminalWithOptions(conn, requestID, StartOptions{ShellIntegration: true})
+}
+
+// StartTerminalWithOptions starts a new PTY session with explicit launch options
+// or reattaches to an existing active session with the same request ID.
+func StartTerminalWithOptions(conn *websocket.Conn, requestID string, opts StartOptions) bool {
+	return startTerminal(conn, requestID, opts, true)
 }
 
 // ReattachTerminal reattaches an existing PTY session without spawning a new
 // shell if the local session already exited or expired.
 func ReattachTerminal(conn *websocket.Conn, requestID string) bool {
-	return startTerminal(conn, requestID, false)
+	return startTerminal(conn, requestID, StartOptions{ShellIntegration: true}, false)
 }
 
-func startTerminal(conn *websocket.Conn, requestID string, allowCreate bool) bool {
+func startTerminal(conn *websocket.Conn, requestID string, opts StartOptions, allowCreate bool) bool {
 	if flags.DisableWebSsh {
 		notifyTerminate(conn)
 		_ = conn.Close()
@@ -93,7 +127,7 @@ func startTerminal(conn *websocket.Conn, requestID string, allowCreate bool) boo
 		return false
 	}
 
-	session, firstConnection, err := acquireSession(requestID, conn, allowCreate)
+	session, firstConnection, err := acquireSession(requestID, conn, opts, allowCreate)
 	if err != nil {
 		notifyTerminate(conn)
 		_ = conn.Close()
@@ -101,6 +135,9 @@ func startTerminal(conn *websocket.Conn, requestID string, allowCreate bool) boo
 	}
 	if firstConnection {
 		go session.readOutput()
+		go session.watchMeta()
+	} else {
+		session.triggerMeta(true)
 	}
 
 	session.handleInput(conn)
@@ -162,7 +199,7 @@ func CloseSession(requestID string) {
 	}
 }
 
-func acquireSession(requestID string, conn *websocket.Conn, allowCreate bool) (*terminalSession, bool, error) {
+func acquireSession(requestID string, conn *websocket.Conn, opts StartOptions, allowCreate bool) (*terminalSession, bool, error) {
 	sessionsMu.Lock()
 	var orphanTerm Terminal
 	session := sessions[requestID]
@@ -174,11 +211,23 @@ func acquireSession(requestID string, conn *websocket.Conn, allowCreate bool) (*
 		}
 		sessionsMu.Unlock()
 
-		impl, err := newTerminalImpl()
+		impl, err := newTerminalImpl(opts)
 		if err != nil {
 			return nil, false, err
 		}
-		session = &terminalSession{id: requestID, term: impl.term}
+		session = &terminalSession{
+			id:        requestID,
+			term:      impl.term,
+			retention: opts.Retention,
+			baseMeta: TerminalMeta{
+				Shell:            impl.shell,
+				Cmdline:          impl.cmdline,
+				Cwd:              impl.workingDir,
+				ShellIntegration: impl.shellIntegration,
+			},
+			metaStop:   make(chan struct{}),
+			metaNotify: make(chan struct{}, 1),
+		}
 
 		sessionsMu.Lock()
 		if sessions[requestID] != nil {
@@ -248,6 +297,9 @@ func startConnKeepalive(conn *websocket.Conn) (stop func(), refreshReadDeadline 
 				return
 			case <-ticker.C:
 				if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeWait)); err != nil {
+					// Ping 写超时说明底层写已被背压卡死：主动关闭连接，
+					// 中断阻塞中的数据帧写并触发读循环退出，避免会话半死不活。
+					_ = conn.Close()
 					return
 				}
 			}
@@ -287,6 +339,7 @@ func (s *terminalSession) handleInput(conn *websocket.Conn) {
 		switch cmd.Type {
 		case controlTypeReady:
 			s.markBrowserActive()
+			s.triggerMeta(true)
 		case controlTypeResize:
 			s.markBrowserActive()
 			if cmd.Cols > 0 && cmd.Rows > 0 {
@@ -339,15 +392,128 @@ func (s *terminalSession) readOutput() {
 	}
 }
 
+func (s *terminalSession) ensureMetaChansLocked() (stopCh chan struct{}, notifyCh chan struct{}) {
+	if s.metaStop == nil {
+		s.metaStop = make(chan struct{})
+	}
+	if s.metaNotify == nil {
+		s.metaNotify = make(chan struct{}, 1)
+	}
+	return s.metaStop, s.metaNotify
+}
+
+func (s *terminalSession) stopMetaLocked() {
+	if s.metaStop != nil {
+		select {
+		case <-s.metaStop:
+		default:
+			close(s.metaStop)
+		}
+	}
+}
+
+func (s *terminalSession) triggerMeta(force bool) {
+	s.mu.Lock()
+	if s.removed {
+		s.mu.Unlock()
+		return
+	}
+	_, notifyCh := s.ensureMetaChansLocked()
+	if force {
+		s.metaForce = true
+	}
+	s.mu.Unlock()
+
+	select {
+	case notifyCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *terminalSession) collectMeta() TerminalMeta {
+	if inspector, ok := s.term.(metaInspector); ok {
+		return inspector.InspectMeta()
+	}
+	return s.baseMeta
+}
+
+func (s *terminalSession) sendMetaIfNeeded(force bool, lastSent *TerminalMeta, hasSent *bool) {
+	meta := s.collectMeta()
+
+	s.mu.Lock()
+	if s.removed {
+		s.mu.Unlock()
+		return
+	}
+	conn := s.conn
+	detached := s.browserDetached
+	s.mu.Unlock()
+
+	if conn == nil || detached {
+		return
+	}
+	if *hasSent && !force && meta == *lastSent {
+		return
+	}
+	if err := s.writeJSON(conn, controlMessage{Type: controlTypeMeta, Meta: &meta}); err != nil {
+		return
+	}
+	*lastSent = meta
+	*hasSent = true
+}
+
+func (s *terminalSession) watchMeta() {
+	s.mu.Lock()
+	if s.removed {
+		s.mu.Unlock()
+		return
+	}
+	stopCh, notifyCh := s.ensureMetaChansLocked()
+	s.mu.Unlock()
+
+	var lastSent TerminalMeta
+	hasSent := false
+	s.sendMetaIfNeeded(true, &lastSent, &hasSent)
+
+	ticker := time.NewTicker(getTerminalMetaInterval())
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-stopCh:
+			return
+		case <-notifyCh:
+			s.mu.Lock()
+			force := s.metaForce
+			s.metaForce = false
+			s.mu.Unlock()
+			s.sendMetaIfNeeded(force, &lastSent, &hasSent)
+		case <-ticker.C:
+			s.mu.Lock()
+			force := s.metaForce
+			s.metaForce = false
+			s.mu.Unlock()
+			s.sendMetaIfNeeded(force, &lastSent, &hasSent)
+		}
+	}
+}
+
 func (s *terminalSession) writeMessage(conn *websocket.Conn, messageType int, data []byte) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	// 数据帧写会覆写底层 net.Conn 写截止：必须在持有 writeMu 期间显式设置
+	// 有限写超时，否则半开连接/TCP 零窗口背压会让 writeMu 被无限期占用，
+	// 阻塞到期清理与终止通知，最终泄漏 PTY 与协程。
+	_, _, _, writeWait := getTerminalTiming()
+	_ = conn.SetWriteDeadline(time.Now().Add(writeWait))
 	return conn.WriteMessage(messageType, data)
 }
 
 func (s *terminalSession) writeJSON(conn *websocket.Conn, v interface{}) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	_, _, _, writeWait := getTerminalTiming()
+	_ = conn.SetWriteDeadline(time.Now().Add(writeWait))
 	return conn.WriteJSON(v)
 }
 
@@ -359,13 +525,7 @@ func (s *terminalSession) startTimerLocked(retention time.Duration) {
 	gen := s.timerGen
 	s.timerDeadline = time.Now().Add(retention)
 	s.timer = time.AfterFunc(retention, func() {
-		s.mu.Lock()
-		if s.removed || s.timerGen != gen {
-			s.mu.Unlock()
-			return
-		}
-		s.mu.Unlock()
-		closeSession(s.id, s, true)
+		closeSessionWithGen(s.id, s, true, &gen)
 	})
 }
 
@@ -378,8 +538,16 @@ func (s *terminalSession) stopTimerLocked() {
 	}
 }
 
-func (s *terminalSession) markBrowserDetached() {
+func (s *terminalSession) retentionDuration() time.Duration {
+	if s != nil && s.retention > 0 {
+		return s.retention
+	}
 	retention, _, _, _ := getTerminalTiming()
+	return retention
+}
+
+func (s *terminalSession) markBrowserDetached() {
+	retention := s.retentionDuration()
 	s.mu.Lock()
 	if !s.removed {
 		s.browserDetached = true
@@ -400,7 +568,7 @@ func (s *terminalSession) markBrowserActive() {
 // detach 保留 PTY，等待服务端用同一个 request_id 重连回来。
 // 超过保留窗口仍未重连则清理；若已在挂起倒计时中则不重置截止时间。
 func (s *terminalSession) detach(conn *websocket.Conn) {
-	retention, _, _, _ := getTerminalTiming()
+	retention := s.retentionDuration()
 	s.mu.Lock()
 	if s.removed || s.conn != conn {
 		s.mu.Unlock()
@@ -413,32 +581,45 @@ func (s *terminalSession) detach(conn *websocket.Conn) {
 }
 
 func closeSession(requestID string, expected *terminalSession, notifyPeer bool) {
+	closeSessionWithGen(requestID, expected, notifyPeer, nil)
+}
+
+// closeSessionWithGen 在 sessionsMu -> session.mu 一致锁序的同一临界区内
+// 核验会话身份、存活状态及（可选）定时器世代，核验通过后立即提交
+// removed 并删除 map 项，随后才释放锁执行网络/PTY 关闭 I/O。
+// 定时器到期回调必须传入触发时的世代：浏览器在到期边界恢复会话后
+// timerGen 已递增，旧世代回调绝不允许误杀已恢复的会话。
+func closeSessionWithGen(requestID string, expected *terminalSession, notifyPeer bool, expectedGen *uint64) {
 	if expected == nil {
 		return
 	}
 	sessionsMu.Lock()
 	session := sessions[requestID]
-	if session == nil || session != expected {
+	if session != expected {
 		sessionsMu.Unlock()
 		return
 	}
-	delete(sessions, requestID)
-	sessionsMu.Unlock()
-
 	session.mu.Lock()
-	if session.removed {
+	if session.removed ||
+		(expectedGen != nil && (session.timerGen != *expectedGen || session.timer == nil)) {
 		session.mu.Unlock()
+		sessionsMu.Unlock()
 		return
 	}
 	session.removed = true
 	session.stopTimerLocked()
+	session.stopMetaLocked()
 	conn := session.conn
 	session.conn = nil
 	term := session.term
+	delete(sessions, requestID)
 	session.mu.Unlock()
+	sessionsMu.Unlock()
 
 	if conn != nil {
 		if notifyPeer {
+			// terminate 通知失败/超时不允许阻塞 conn.Close 与 PTY 释放：
+			// writeJSON 持有 writeMu 且有有限写超时兜底。
 			_ = session.writeJSON(conn, controlMessage{Type: controlTypeTerminate})
 		}
 		_ = conn.Close()

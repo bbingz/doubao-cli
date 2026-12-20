@@ -10,6 +10,8 @@ COPY --chmod=755 doubao-cli-${TARGETOS}-${TARGETARCH} /app/doubao-cli
 
 RUN touch /.doubao-cli-container
 
+ENV GODEBUG=disablethp=1
+
 ENTRYPOINT ["/app/doubao-cli"]
 # 运行时请指定参数
 # Please specify parameters at runtime.

@@ -30,7 +30,7 @@ FORK_REPO="${FORK_REPO:-bbingz/doubao-cli}"
 if [ -z "$FORK_REPO" ]; then
   echo "WARNING: FORK_REPO is empty; auto-update will be disabled in this build."
 fi
-LDFLAGS="-s -w -X github.com/komari-monitor/komari-agent/update.CurrentVersion=${VERSION} -X github.com/komari-monitor/komari-agent/update.AssetPrefix=${ASSET_PREFIX} -X github.com/komari-monitor/komari-agent/update.Repo=${FORK_REPO}"
+LDFLAGS="-s -w -buildid= -X github.com/komari-monitor/komari-agent/update.CurrentVersion=${VERSION} -X github.com/komari-monitor/komari-agent/update.AssetPrefix=${ASSET_PREFIX} -X github.com/komari-monitor/komari-agent/update.Repo=${FORK_REPO}"
 
 # 初始化失败列表
 FAILED_BUILDS=()

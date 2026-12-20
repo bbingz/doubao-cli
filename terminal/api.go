@@ -12,7 +12,7 @@ import (
 // it to the requested geometry. It is used by the embedded SSH server, which
 // needs the same shell experience as the panel's WebSocket terminal.
 func NewShell(cols, rows int) (Terminal, error) {
-	impl, err := newTerminalImpl()
+	impl, err := newTerminalImpl(StartOptions{})
 	if err != nil {
 		return nil, err
 	}
