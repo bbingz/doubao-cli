@@ -70,8 +70,8 @@ func TestPrepareShellIntegrationModes(t *testing.T) {
 	if !zshLaunch.enabled {
 		t.Fatalf("expected zsh integration enabled")
 	}
-	if orig, ok := lookupEnv(zshLaunch.env, "KOMARI_ORIG_ZDOTDIR"); !ok || orig != "/custom/zsh" {
-		t.Fatalf("expected KOMARI_ORIG_ZDOTDIR=/custom/zsh, got %q (ok=%v)", orig, ok)
+	if orig, ok := lookupEnv(zshLaunch.env, "NODE_ORIG_ZDOTDIR"); !ok || orig != "/custom/zsh" {
+		t.Fatalf("expected NODE_ORIG_ZDOTDIR=/custom/zsh, got %q (ok=%v)", orig, ok)
 	}
 	if zdotdir, ok := lookupEnv(zshLaunch.env, "ZDOTDIR"); !ok || zdotdir == "/custom/zsh" || zdotdir == "" {
 		t.Fatalf("expected temporary ZDOTDIR override, got %q", zdotdir)
@@ -105,7 +105,7 @@ func TestBashIntegrationScriptSyntaxAndEscaping(t *testing.T) {
 		t.Fatalf("bash -n failed for %s: %v\n%s", scriptPath, err, out)
 	}
 
-	// 验证 __komari_escape_value 对特殊字符（反斜杠、分号、换行、回车、&、UTF-8）与数组型 PROMPT_COMMAND 的兼容性
+	// 验证 __node_escape_value 对特殊字符（反斜杠、分号、换行、回车、&、UTF-8）与数组型 PROMPT_COMMAND 的兼容性
 	evalScript := `
 source "` + filepath.ToSlash(scriptPath) + `"
 # 非交互模式下 script 提前 return，手动提取并测试函数体或强制设置交互测试不触发 exit
@@ -118,14 +118,14 @@ source "` + filepath.ToSlash(scriptPath) + `"
 		t.Fatalf("read embedded script: %v", err)
 	}
 	content := string(data)
-	start := strings.Index(content, "__komari_escape_value()")
-	end := strings.Index(content, "__komari_pc_begin()")
+	start := strings.Index(content, "__node_escape_value()")
+	end := strings.Index(content, "__node_pc_begin()")
 	if start < 0 || end <= start {
-		t.Fatalf("cannot locate __komari_escape_value in script")
+		t.Fatalf("cannot locate __node_escape_value in script")
 	}
 	fnBody := content[start:end]
 	testCmd := exec.Command(bashBin, "-c", fnBody+`
-out=$(__komari_escape_value $'a\\b;c\nd\re&中文')
+out=$(__node_escape_value $'a\\b;c\nd\re&中文')
 printf '%s' "$out"
 `)
 	outBytes, err := testCmd.CombinedOutput()

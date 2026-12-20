@@ -754,6 +754,9 @@ func CheckAndUpdate() error {
 // CheckAndUpdateForVersionLine updates to "latest", a wildcard version line,
 // an exact SemVer, "snapshot", or an exact Snapshot-* tag.
 func CheckAndUpdateForVersionLine(target string) error {
+	if Repo == "" {
+		return errors.New("auto-update disabled: no release repository configured")
+	}
 	parsed, err := parseUpdateTarget(target)
 	if err != nil {
 		return err

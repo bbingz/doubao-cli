@@ -76,17 +76,17 @@ export AGENT_TOKEN="your-token"
 
 ## 手动升级
 
-仅替换二进制文件，不会修改或覆盖现有服务配置与启动参数（升级完成后请重启 `komari-agent` 服务）：
+仅替换二进制文件，不会修改或覆盖现有服务配置与启动参数（升级完成后请重启 `doubao-cli` 服务）：
 
 ```bash
 # 升级到最新稳定版（Snapshot 版本默认跟踪最新 Snapshot）
-./komari-agent update
+./doubao-cli update
 
 # 指定精确版本、版本线或预览通道
-./komari-agent update --version 1.6.20
-./komari-agent update --version 1.6.*
-./komari-agent update --version snapshot
-./komari-agent update --version latest
+./doubao-cli update --version v1.7.0
+./doubao-cli update --version 1.6.*
+./doubao-cli update --version snapshot
+./doubao-cli update --version latest
 ```
 
 详见 `cmd/flags/flag.go` 及 `cmd/root.go`

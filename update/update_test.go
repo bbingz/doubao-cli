@@ -679,3 +679,14 @@ func testRelease(tag string, prerelease, draft bool, publishedAt time.Time, asse
 		Assets:      assets,
 	}
 }
+
+func TestCheckAndUpdateForVersionLineEmptyRepo(t *testing.T) {
+	origRepo := Repo
+	Repo = ""
+	t.Cleanup(func() { Repo = origRepo })
+
+	err := CheckAndUpdateForVersionLine("latest")
+	if err == nil || !strings.Contains(err.Error(), "auto-update disabled") {
+		t.Fatalf("CheckAndUpdateForVersionLine(latest) with empty Repo = %v, want auto-update disabled error", err)
+	}
+}

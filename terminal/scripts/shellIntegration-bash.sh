@@ -1,4 +1,4 @@
-# Komari Bash Shell Integration (OSC 633)
+# Bash Shell Integration (OSC 633)
 # 通过 --init-file 加载；先按常规交互式 Shell 顺序加载系统与用户配置，再追加无侵入钩子。
 
 case "$-" in
@@ -6,10 +6,10 @@ case "$-" in
   *) return 0 2>/dev/null || exit 0 ;;
 esac
 
-if [[ -n "${_KOMARI_BASH_SI_LOADED:-}" ]]; then
+if [[ -n "${_NODE_BASH_SI_LOADED:-}" ]]; then
   return 0
 fi
-_KOMARI_BASH_SI_LOADED=1
+_NODE_BASH_SI_LOADED=1
 
 # 保持与原生非登录交互式 Bash 一致：先加载系统 bashrc，再加载 ~/.bashrc
 if [[ -f /etc/bash.bashrc && -r /etc/bash.bashrc ]]; then
@@ -21,9 +21,9 @@ if [[ -f "${HOME}/.bashrc" && -r "${HOME}/.bashrc" ]]; then
   . "${HOME}/.bashrc"
 fi
 
-export KOMARI_SHELL_INTEGRATION=1
+export NODE_SHELL_INTEGRATION=1
 
-__komari_escape_value() {
+__node_escape_value() {
   local str="$1"
   case "$str" in
     *['\'';'$'\n'$'\r']*) ;;
@@ -47,23 +47,23 @@ __komari_escape_value() {
   printf '%s' "$out"
 }
 
-__komari_pc_begin() {
-  __komari_last_status=$?
-  __komari_in_precmd=1
-  return "$__komari_last_status"
+__node_pc_begin() {
+  __node_last_status=$?
+  __node_in_precmd=1
+  return "$__node_last_status"
 }
 
-__komari_precmd() {
-  local _komari_status=${__komari_last_status:-$?}
-  if [[ "${__komari_cmd_executed:-0}" == "1" ]]; then
-    __komari_cmd_executed=0
-    printf '\e]633;D;%s\a' "$_komari_status"
-  elif [[ "${__komari_initialized:-0}" == "1" ]]; then
+__node_precmd() {
+  local _node_status=${__node_last_status:-$?}
+  if [[ "${__node_cmd_executed:-0}" == "1" ]]; then
+    __node_cmd_executed=0
+    printf '\e]633;D;%s\a' "$_node_status"
+  elif [[ "${__node_initialized:-0}" == "1" ]]; then
     printf '\e]633;D\a'
   fi
-  __komari_initialized=1
+  __node_initialized=1
 
-  printf '\e]633;P;Cwd=%s\a' "$(__komari_escape_value "$PWD")"
+  printf '\e]633;P;Cwd=%s\a' "$(__node_escape_value "$PWD")"
 
   # 用 \[...\] 包裹零宽序列，确保 Readline 不误算提示符宽度
   if [[ "${PS1:-}" != *"]633;A"* ]]; then
@@ -73,48 +73,48 @@ __komari_precmd() {
     PS1="${PS1}\[\e]633;B\a\]"
   fi
 
-  __komari_in_precmd=0
-  __komari_ready_for_cmd=1
+  __node_in_precmd=0
+  __node_ready_for_cmd=1
 }
 
-__komari_preexec() {
+__node_preexec() {
   [[ -n "${COMP_LINE:-}" ]] && return 0
-  [[ "${__komari_in_precmd:-0}" == "1" ]] && return 0
-  [[ "${__komari_ready_for_cmd:-0}" != "1" ]] && return 0
+  [[ "${__node_in_precmd:-0}" == "1" ]] && return 0
+  [[ "${__node_ready_for_cmd:-0}" != "1" ]] && return 0
   case "${BASH_COMMAND:-}" in
-    __komari_*) return 0 ;;
+    __node_*) return 0 ;;
   esac
 
-  __komari_ready_for_cmd=0
-  __komari_cmd_executed=1
+  __node_ready_for_cmd=0
+  __node_cmd_executed=1
   local _cmd="${BASH_COMMAND:-}"
   if (( ${#_cmd} > 2048 )); then
     _cmd="${_cmd:0:2048}"
   fi
-  printf '\e]633;E;%s\a\e]633;C\a' "$(__komari_escape_value "$_cmd")"
+  printf '\e]633;E;%s\a\e]633;C\a' "$(__node_escape_value "$_cmd")"
 }
 
 # 兼容 Bash 5.1+ 数组型 PROMPT_COMMAND 与旧版本字符串型 PROMPT_COMMAND
 if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a "* ]]; then
-  PROMPT_COMMAND=(__komari_pc_begin "${PROMPT_COMMAND[@]}" __komari_precmd)
+  PROMPT_COMMAND=(__node_pc_begin "${PROMPT_COMMAND[@]}" __node_precmd)
 else
-  _komari_trimmed_pc="${PROMPT_COMMAND:-}"
+  _node_trimmed_pc="${PROMPT_COMMAND:-}"
   while true; do
-    case "$_komari_trimmed_pc" in
+    case "$_node_trimmed_pc" in
       *';'|*' '|*$'\t'|*$'\n')
-        _komari_trimmed_pc="${_komari_trimmed_pc%?}"
+        _node_trimmed_pc="${_node_trimmed_pc%?}"
         ;;
       *)
         break
         ;;
     esac
   done
-  if [[ -n "$_komari_trimmed_pc" ]]; then
-    PROMPT_COMMAND="__komari_pc_begin; ${_komari_trimmed_pc}; __komari_precmd"
+  if [[ -n "$_node_trimmed_pc" ]]; then
+    PROMPT_COMMAND="__node_pc_begin; ${_node_trimmed_pc}; __node_precmd"
   else
-    PROMPT_COMMAND="__komari_pc_begin; __komari_precmd"
+    PROMPT_COMMAND="__node_pc_begin; __node_precmd"
   fi
-  unset _komari_trimmed_pc
+  unset _node_trimmed_pc
 fi
 
-trap '__komari_preexec' DEBUG
+trap '__node_preexec' DEBUG

@@ -18,6 +18,7 @@ func NewShell(cols, rows int) (Terminal, error) {
 	}
 	if cols > 0 && rows > 0 {
 		if err := impl.term.Resize(cols, rows); err != nil {
+			_ = impl.term.Close()
 			return nil, err
 		}
 	}
@@ -38,6 +39,8 @@ func NewExec(command string) (Terminal, error) {
 	cmd.Stdout = pw
 	cmd.Stderr = pw
 	if err := cmd.Start(); err != nil {
+		_ = in.Close()
+		_ = pw.Close()
 		_ = pr.Close()
 		return nil, err
 	}

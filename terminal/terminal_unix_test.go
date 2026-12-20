@@ -36,8 +36,8 @@ func TestMotdShellPreludeExecsSelectedShellFromArgument(t *testing.T) {
 }
 
 func TestBuildMotdShellCommandWithForwardedArgs(t *testing.T) {
-	cmd := buildMotdShellCommand("/bin/bash", "--init-file", "/tmp/komari-si.sh")
-	wantArgs := []string{"/bin/sh", "-c", motdShellPrelude, brand.Name, "/bin/bash", "--init-file", "/tmp/komari-si.sh"}
+	cmd := buildMotdShellCommand("/bin/bash", "--init-file", "/tmp/node-si.sh")
+	wantArgs := []string{"/bin/sh", "-c", motdShellPrelude, brand.Name, "/bin/bash", "--init-file", "/tmp/node-si.sh"}
 	if !reflect.DeepEqual(cmd.Args, wantArgs) {
 		t.Fatalf("unexpected forwarded command args:\nwant %#v\n got %#v", wantArgs, cmd.Args)
 	}

@@ -36,7 +36,7 @@ func ensureShellScriptDir() (string, error) {
 		shellScriptDir = ""
 	}
 
-	dir, err := os.MkdirTemp("", "komari-si-*")
+	dir, err := os.MkdirTemp("", "node-si-*")
 	if err != nil {
 		return "", err
 	}
@@ -66,7 +66,7 @@ func materializeScript(relEmbedPath, relDiskPath string) (string, error) {
 		baseDir = shellScriptDir
 	}
 	if _, statErr := os.Stat(baseDir); statErr != nil {
-		dir, mkErr := os.MkdirTemp("", "komari-si-*")
+		dir, mkErr := os.MkdirTemp("", "node-si-*")
 		if mkErr != nil {
 			return "", mkErr
 		}
@@ -167,10 +167,10 @@ func prepareShellIntegration(shell string, baseEnv []string, enabled bool) shell
 		}
 		zshDir := filepath.Dir(zshenvPath)
 		if origZdotdir, ok := lookupEnv(envCopy, "ZDOTDIR"); ok {
-			envCopy = upsertEnv(envCopy, "KOMARI_ORIG_ZDOTDIR", origZdotdir)
+			envCopy = upsertEnv(envCopy, "NODE_ORIG_ZDOTDIR", origZdotdir)
 		}
 		envCopy = upsertEnv(envCopy, "ZDOTDIR", zshDir)
-		envCopy = upsertEnv(envCopy, "_KOMARI_ZDOTDIR", zshDir)
+		envCopy = upsertEnv(envCopy, "_NODE_ZDOTDIR", zshDir)
 		return shellIntegrationLaunch{
 			env:     envCopy,
 			cmdline: shell,
@@ -180,7 +180,7 @@ func prepareShellIntegration(shell string, baseEnv []string, enabled bool) shell
 	case "fish":
 		fishScript, err := materializeScript(
 			"scripts/shellIntegration-fish.fish",
-			filepath.Join("fish_xdg", "fish", "vendor_conf.d", "komari_shell_integration.fish"),
+			filepath.Join("fish_xdg", "fish", "vendor_conf.d", "node_shell_integration.fish"),
 		)
 		if err != nil {
 			return shellIntegrationLaunch{env: envCopy, cmdline: shell, enabled: false}
@@ -191,7 +191,7 @@ func prepareShellIntegration(shell string, baseEnv []string, enabled bool) shell
 			origXdg = "/usr/local/share:/usr/share"
 		}
 		envCopy = upsertEnv(envCopy, "XDG_DATA_DIRS", fmt.Sprintf("%s%c%s", fishXdgDir, os.PathListSeparator, origXdg))
-		envCopy = upsertEnv(envCopy, "_KOMARI_FISH_XDG_DIR", fishXdgDir)
+		envCopy = upsertEnv(envCopy, "_NODE_FISH_XDG_DIR", fishXdgDir)
 		return shellIntegrationLaunch{
 			env:     envCopy,
 			cmdline: shell,

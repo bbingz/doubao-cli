@@ -57,7 +57,11 @@ for GOOS in "${OS_LIST[@]}"; do
     env GOOS=$GOOS GOARCH=$GOARCH CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags="$LDFLAGS" -o "./build/$BINARY_NAME"
 
     if [ $? -eq 0 ] && [ -n "$DEBRAND" ]; then
-      $DEBRAND "./build/$BINARY_NAME" >/dev/null || echo -e "${RED}debrand failed for $BINARY_NAME${NC}"
+      if ! $DEBRAND "./build/$BINARY_NAME" >/dev/null; then
+        echo -e "${RED}debrand failed for $BINARY_NAME${NC}"
+        FAILED_BUILDS+=("$GOOS/$GOARCH (debrand)")
+        continue
+      fi
     fi
 
     if [ ! -f "./build/$BINARY_NAME" ]; then
@@ -75,6 +79,7 @@ if [ ${#FAILED_BUILDS[@]} -ne 0 ]; then
   for BUILD in "${FAILED_BUILDS[@]}"; do
     echo -e "${RED}- $BUILD${NC}"
   done
+  exit 1
 else
   echo -e "\n${GREEN}All builds completed successfully.${NC}"
 fi

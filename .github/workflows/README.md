@@ -25,10 +25,10 @@ The important design split is:
 Binary names must remain compatible with the updater, installer scripts, and
 Dockerfile:
 
-- Release and snapshot assets are named `komari-agent-${GOOS}-${GOARCH}`.
+- Release and snapshot assets are named `doubao-cli-${GOOS}-${GOARCH}`.
 - Windows assets append `.exe`.
 - The Dockerfile expects prebuilt Linux binaries named
-  `komari-agent-${TARGETOS}-${TARGETARCH}` in the Docker build context.
+  `doubao-cli-${TARGETOS}-${TARGETARCH}` in the Docker build context.
 
 The agent version is embedded with:
 

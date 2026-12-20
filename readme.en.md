@@ -1,15 +1,17 @@
-# komari-agent
+# doubao-cli
 
-[简体中文](readme.md) | English
+简体中文: [readme.md](readme.md) | English
+
+Internal `doubao-cli` fork of `komari-agent`. See [FORK.md](FORK.md) for fork differences, build flags, and the embedded SSH channel.
 
 ## Configuration
 
-Agent parameters can be passed as command-line flags, environment variables, or a JSON configuration file.
+Parameters can be passed as command-line flags, environment variables, or a JSON configuration file.
 
 Minimal startup example:
 
 ```bash
-./komari-agent --endpoint "https://example.com" --token "your-token"
+./doubao-cli --endpoint "https://example.com" --token "your-token"
 ```
 
 Using environment variables:
@@ -17,74 +19,30 @@ Using environment variables:
 ```bash
 export AGENT_ENDPOINT="https://example.com"
 export AGENT_TOKEN="your-token"
-./komari-agent
+./doubao-cli
 ```
 
 Using a JSON configuration file:
 
 ```bash
-./komari-agent --config ./config.json
+./doubao-cli --config ./config.json
 ```
 
-Example `config.json`:
+Run `./doubao-cli --help` for the full flag list (including `--cgroup-cpu`, `--zfs-pools`, `--disk-total`, `--disable-btrfs-quota`, `--prefer-ip-version`, `--ssh-listen`, and `--ssh-relay`).
 
-```json
-{
-  "endpoint": "https://example.com",
-  "token": "your-token",
-  "interval": 3,
-  "disable_auto_update": false,
-  "disable_web_ssh": false,
-  "ignore_unsafe_cert": false
-}
-```
+## Manual Update
 
-Configuration precedence, from lowest to highest: defaults, command-line flags, environment variables, JSON configuration file.
-
-Common options:
-
-The "Supported since" column shows the first release tag in which the option itself appeared. Environment variables and the JSON configuration file are supported from `1.1.33` onwards; options that predate the earliest tag are marked `0.0.9`.
-
-| JSON field | Environment variable | Command-line flag | Description | Supported since |
-| --- | --- | --- | --- | --- |
-| `endpoint` | `AGENT_ENDPOINT` | `--endpoint`, `-e` | Panel address | `0.0.9` |
-| `token` | `AGENT_TOKEN` | `--token`, `-t` | Agent token | `0.0.9` |
-| `interval` | `AGENT_INTERVAL` | `--interval`, `-i` | Data collection interval, in seconds | `0.0.9` |
-| `disable_auto_update` | `AGENT_DISABLE_AUTO_UPDATE` | `--disable-auto-update` | Disable automatic updates | `0.0.9` |
-| `disable_web_ssh` | `AGENT_DISABLE_WEB_SSH` | `--disable-web-ssh` | Disable remote control | `0.0.9` |
-| `ignore_unsafe_cert` | `AGENT_IGNORE_UNSAFE_CERT` | `--ignore-unsafe-cert`, `-u` | Ignore unsafe certificates | `0.0.9` |
-| `include_nics` | `AGENT_INCLUDE_NICS` | `--include-nics` | Only count the listed NICs, comma-separated | `0.0.22` |
-| `exclude_nics` | `AGENT_EXCLUDE_NICS` | `--exclude-nics` | Exclude the listed NICs, comma-separated | `0.0.22` |
-| `include_mountpoints` | `AGENT_INCLUDE_MOUNTPOINTS` | `--include-mountpoint` | Only count the listed mount points, semicolon-separated | `0.1.0` |
-| `zfs_pools` | `AGENT_ZFS_POOLS` | `--zfs-pools` | Collect SIZE/ALLOC capacity of specified ZFS pools via `zpool list` (comma- or semicolon-separated; `*` for all pools) | Unreleased |
-| `cgroup_cpu` | `AGENT_CGROUP_CPU` | `--cgroup-cpu` | Report CPU usage across the mounted Linux cgroup v2/v1 root as a percentage of available cores and quota. Disabled by default. The first sample and unavailable counters use system CPU usage. Load averages stay unchanged. | Unreleased |
-| `disk_total` | `AGENT_DISK_TOTAL` | `--disk-total` | Report a fixed disk total (e.g. `1G`, `512M`; K/M/G/T are 1024-based) and compute used space by scanning files; for btrfs quotas or container storage where `statfs` reports the whole pool | Unreleased |
-| `month_rotate` | `AGENT_MONTH_ROTATE` | `--month-rotate` | Day of month to reset traffic statistics, `0` disables | `0.1.0` |
-| `auto_discovery_key` | `AGENT_AUTO_DISCOVERY_KEY` | `--auto-discovery` | Auto-discovery key | `1.0.40` |
-| `custom_dns` | `AGENT_CUSTOM_DNS` | `--custom-dns` | Custom DNS server | `1.0.80` |
-| `enable_gpu` | `AGENT_ENABLE_GPU` | `--gpu` | Enable detailed GPU monitoring | `1.0.80` |
-| `disable_compression` | `AGENT_DISABLE_COMPRESSION` | `--disable-compression` | Disable v2 transport compression | `1.2.10` |
-| `prefer_ip_version` | `AGENT_PREFER_IP_VERSION` | `--prefer-ip-version` | Preferred IP version, `4` or `6` | Unreleased |
-
-For the full parameter list, run:
+Replaces only the binary while keeping the existing service configuration and arguments (restart the `doubao-cli` service after updating):
 
 ```bash
-./komari-agent --help
+# Update to the latest stable release (Snapshot builds track the latest Snapshot)
+./doubao-cli update
+
+# Target a specific version, version line, or snapshot channel
+./doubao-cli update --version v1.7.0
+./doubao-cli update --version 1.6.*
+./doubao-cli update --version snapshot
+./doubao-cli update --version latest
 ```
 
-## Manual Upgrade
-
-Replaces only the binary without modifying or overwriting existing service configuration or startup flags (please restart the `komari-agent` service after upgrading):
-
-```bash
-# Upgrade to the latest stable release (Snapshot builds track the latest Snapshot by default)
-./komari-agent update
-
-# Specify an exact version, version line, or preview channel
-./komari-agent update --version 1.6.20
-./komari-agent update --version 1.6.*
-./komari-agent update --version snapshot
-./komari-agent update --version latest
-```
-
-See also `cmd/flags/flag.go` and `cmd/root.go`.
+See `cmd/flags/flag.go` and `cmd/root.go` for all configuration options.

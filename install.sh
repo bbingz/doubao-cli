@@ -201,8 +201,14 @@ case $os_type in
         ;;
 esac
 
+# shell_quote wraps a single argument in POSIX single quotes.
+shell_quote() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
 # Parse install-specific arguments
 komari_args=""
+komari_args_quoted=""
 # [[ ]] -> [ ] (POSIX)
 while [ $# -gt 0 ]; do
     case $1 in
@@ -254,6 +260,7 @@ while [ $# -gt 0 ]; do
         *)
             # Non-install arguments go to komari_args
             komari_args="$komari_args $1"
+            komari_args_quoted="$komari_args_quoted $(shell_quote "$1")"
             shift
             ;;
     esac
@@ -261,6 +268,17 @@ done
 
 # Remove leading space from komari_args if present
 komari_args="${komari_args# }"
+komari_args_quoted="${komari_args_quoted# }"
+
+# A direct, unprivileged installation belongs entirely to the invoking user.
+# Remap target_dir before deriving config_path or writing config.json.
+if [ "$EUID" -ne 0 ] && [ "$install_dir_specified" = false ]; then
+    case "$os_name" in
+        linux|freebsd)
+            target_dir="${XDG_DATA_HOME:-$HOME/.local/share}/doubao-cli"
+            ;;
+    esac
+fi
 
 # json_escape escapes a value for the config file written below.
 json_escape() {
@@ -278,7 +296,7 @@ cfg_adkey=""
 cfg_sshpass=""
 cfg_relaypass=""
 remaining_args=""
-set -- $komari_args
+eval "set -- $komari_args_quoted"
 while [ $# -gt 0 ]; do
     case "$1" in
         -e|--endpoint) cfg_endpoint="$2"; shift 2 ;;
@@ -297,29 +315,33 @@ done
 remaining_args="${remaining_args# }"
 
 if [ -n "$cfg_endpoint$cfg_token$cfg_adkey$cfg_sshpass$cfg_relaypass" ]; then
-    mkdir -p "$target_dir"
-    cfg_first=1
-    emit_json_field() {
-        if [ "$cfg_first" -eq 1 ]; then
-            cfg_first=0
-        else
-            printf ',\n' >> "$config_path"
+    if [ "$install_preview" = true ]; then
+        log_info "Preview mode: skipping config.json write"
+    else
+        mkdir -p "$target_dir"
+        cfg_first=1
+        emit_json_field() {
+            if [ "$cfg_first" -eq 1 ]; then
+                cfg_first=0
+            else
+                printf ',\n' >> "$config_path"
+            fi
+            printf '  "%s": "%s"' "$1" "$(json_escape "$2")" >> "$config_path"
+        }
+        printf '{\n' > "$config_path"
+        [ -n "$cfg_endpoint" ] && emit_json_field endpoint "$cfg_endpoint"
+        [ -n "$cfg_token" ] && emit_json_field token "$cfg_token"
+        [ -n "$cfg_adkey" ] && emit_json_field auto_discovery_key "$cfg_adkey"
+        [ -n "$cfg_sshpass" ] && emit_json_field ssh_password "$cfg_sshpass"
+        [ -n "$cfg_relaypass" ] && emit_json_field ssh_relay_password "$cfg_relaypass"
+        printf '\n}\n' >> "$config_path"
+        chmod 600 "$config_path" 2>/dev/null || true
+        if [ -n "$service_user" ] && [ "$EUID" -eq 0 ]; then
+            chown "$service_user" "$config_path" 2>/dev/null || true
         fi
-        printf '  "%s": "%s"' "$1" "$(json_escape "$2")" >> "$config_path"
-    }
-    printf '{\n' > "$config_path"
-    [ -n "$cfg_endpoint" ] && emit_json_field endpoint "$cfg_endpoint"
-    [ -n "$cfg_token" ] && emit_json_field token "$cfg_token"
-    [ -n "$cfg_adkey" ] && emit_json_field auto_discovery_key "$cfg_adkey"
-    [ -n "$cfg_sshpass" ] && emit_json_field ssh_password "$cfg_sshpass"
-    [ -n "$cfg_relaypass" ] && emit_json_field ssh_relay_password "$cfg_relaypass"
-    printf '\n}\n' >> "$config_path"
-    chmod 600 "$config_path" 2>/dev/null || true
-    if [ -n "$service_user" ] && [ "$EUID" -eq 0 ]; then
-        chown "$service_user" "$config_path" 2>/dev/null || true
+        komari_args="--config $config_path $remaining_args"
+        log_info "Secrets moved to $config_path (mode 600)"
     fi
-    komari_args="--config $config_path $remaining_args"
-    log_info "Secrets moved to $config_path (mode 600)"
 fi
 
 # The built-in SSH channel is on by default but bound to loopback: publishing a
@@ -329,15 +351,6 @@ if [ "$install_no_ssh" != "true" ]; then
     case "$komari_args" in
         *--ssh-listen*) ;;
         *) komari_args="$komari_args --ssh-listen $ssh_listen" ;;
-    esac
-fi
-
-# A direct, unprivileged installation belongs entirely to the invoking user.
-if [ "$EUID" -ne 0 ] && [ "$install_dir_specified" = false ]; then
-    case "$os_name" in
-        linux|freebsd)
-            target_dir="${XDG_DATA_HOME:-$HOME/.local/share}/doubao-cli"
-            ;;
     esac
 fi
 
@@ -1164,7 +1177,7 @@ elif [ "$init_system" = "upstart" ]; then
     log_info "Using upstart for service management"
     service_file="/etc/init/${service_name}.conf"
     cat > "$service_file" << EOF
-# KOMARI Agent
+# Doubao CLI
 description "Doubao CLI Service"
 
 chdir ${target_dir}

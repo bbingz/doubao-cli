@@ -190,7 +190,7 @@ if (-not $nssmCmd) {
 # download it. nssm.cc is unreliable (it has answered 503 and dropped TLS
 # handshakes), so the fork's release hosts a mirror of nssm 2.24.
 if (-not $nssmCmd) {
-    $legacyNssm = Join-Path (Join-Path $Env:ProgramFiles "Komari") "nssm.exe"
+    $legacyNssm = Join-Path (Join-Path $ProgramFilesDir "Komari") "nssm.exe"
     if (Test-Path $legacyNssm) {
         Log-Info "Reusing nssm from a previous install: $legacyNssm"
         Copy-Item -Path $legacyNssm -Destination $nssmExeToUse -Force
@@ -232,6 +232,12 @@ if (-not $nssmCmd) {
                     if ($attempt -eq 2) { throw }
                     Start-Sleep -Seconds 2
                 }
+            }
+
+            $expectedNssmSha = "81d559b30169bb1df055b8d889676a4ae3b12b5406655b51bbf0c7aba5f2f3c7"
+            $actualNssmSha = (Get-FileHash -Path $TempNssmZipPath -Algorithm SHA256).Hash.ToLower()
+            if ($actualNssmSha -ne $expectedNssmSha) {
+                throw "nssm archive SHA-256 mismatch (got $actualNssmSha, expected $expectedNssmSha)"
             }
 
             if (Test-Path $TempExtractDir) { Remove-Item -Recurse -Force $TempExtractDir }
@@ -349,7 +355,7 @@ function Uninstall-Previous {
 
     # Remove the upstream binary (only after its service is gone, otherwise the
     # image file is locked) and the empty install directory.
-    $legacyDir = Join-Path $Env:ProgramFiles "Komari"
+    $legacyDir = Join-Path $ProgramFilesDir "Komari"
     $legacyExe = Join-Path $legacyDir "komari-agent.exe"
     if (Test-Path $legacyExe) {
         try {
