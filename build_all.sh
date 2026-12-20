@@ -59,6 +59,7 @@ for GOOS in "${OS_LIST[@]}"; do
     if [ $? -eq 0 ] && [ -n "$DEBRAND" ]; then
       if ! $DEBRAND "./build/$BINARY_NAME" >/dev/null; then
         echo -e "${RED}debrand failed for $BINARY_NAME${NC}"
+        rm -f "./build/$BINARY_NAME"
         FAILED_BUILDS+=("$GOOS/$GOARCH (debrand)")
         continue
       fi
