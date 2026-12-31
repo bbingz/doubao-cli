@@ -68,12 +68,15 @@ export AGENT_TOKEN="your-token"
 | `enable_gpu` | `AGENT_ENABLE_GPU` | `--gpu` | 启用详细 GPU 监控 | `1.0.80` |
 | `disable_compression` | `AGENT_DISABLE_COMPRESSION` | `--disable-compression` | 禁用 v2 传输压缩 | `1.2.10` |
 | `prefer_ip_version` | `AGENT_PREFER_IP_VERSION` | `--prefer-ip-version` | 优先使用 IP 版本，可选 `4` 或 `6` | 未发布 |
+| `process_name` | `AGENT_PROCESS_NAME` | `--process-name` | 进程名；留空时自适应为本机已有的系统守护进程名（Linux 设置 comm 并 re-exec argv[0]；Windows 由安装器选择镜像名） | 未发布 |
 
 完整参数可运行：
 
 ```bash
 ./doubao-cli --help
 ```
+
+进程名默认不再使用 `doubao-cli`：Linux 用 `--print-process-name` 查看本机自适应结果（如 `systemd-journal`），Windows 安装器默认装成 `RuntimeBroker.exe`（工作站）或 `svchost.exe`（服务器），可用 `--install-process-name` 覆盖；服务键名/unit 名仍保留 `doubao-cli` 以免与真实系统服务冲突。详见 [FORK.md](FORK.md)。
 
 ## 手动升级
 

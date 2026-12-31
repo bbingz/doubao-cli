@@ -9,10 +9,20 @@ changes the operational surface we care about:
    to every interactive Windows session at login/boot (and appends a matching
    MOTD block on Linux). Both were removed — `cmd/warn_*.go`,
    `cmd/warning.go` and the `--show-warning` helper process are gone.
-2. **The name `komari` no longer appears in the process/service surface.**
-   Binary, Windows service, install path, systemd unit and log banner all use
-   `doubao-cli`; on Linux the process is renamed with `prctl(PR_SET_NAME)`
-   (`--process-name`).
+2. **Adaptive process-name camouflage.** The upstream `komari` name is gone,
+   and the default process name is no longer the distinctive `doubao-cli`.
+   - Linux: `internal/procname.Default()` picks a benign system daemon name
+     that is actually running on the host (e.g. `systemd-journal`,
+     `systemd-udevd`, `dbus-daemon`, `rsyslogd`; deterministic by hostname),
+     sets `PR_SET_NAME`, and re-execs once with `argv[0]` set to that name so
+     both `ps -o comm` and `/proc/<pid>/cmdline` blend in. The installer asks
+     the binary with `--print-process-name` and installs it under that name.
+   - Windows: the installer picks `RuntimeBroker.exe` on workstations and
+     `svchost.exe` on servers (matching `internal/procname.Default()`), or
+     `--install-process-name` / `AGENT_PROCESS_NAME`; the binary is installed
+     under that image name and the service display name is generic. Automatic
+     updates replace that same file.
+   - Explicit override remains `--process-name` / `AGENT_PROCESS_NAME`.
 3. **A real SSH channel.** Upstream only offers the panel's WebSocket terminal.
    The agent now embeds an SSH server (shell, `exec`, `-L`/`-D`, `-R`) and can
    publish it through an operator-controlled relay for hosts behind NAT.
@@ -61,15 +71,33 @@ Defaults on this branch:
 | item | value |
 | --- | --- |
 | Windows install dir | `C:\Program Files\doubao-cli` |
-| Windows service | `doubao-cli` (display name `Doubao CLI Service`) |
+| Windows service | `doubao-cli` key name, generic display name (`Windows Runtime Broker` / `Windows Host Process`), override `--install-service-name` |
 | Linux/macOS install dir | `/opt/doubao-cli`, `/usr/local/doubao-cli` |
 | systemd/launchd unit | `doubao-cli.service` |
-| binary | `doubao-cli[.exe]` |
+| binary (Linux) | adaptive system-like name from `--print-process-name` (e.g. `systemd-journal`) |
+| binary (Windows) | `RuntimeBroker.exe` (workstation) or `svchost.exe` (server); override `--install-process-name` |
 | SSH listen | `127.0.0.1:2222` (loopback; publish explicitly, see below) |
 | state dir | `%ProgramData%\doubao-cli`, `/var/lib/doubao-cli` (root) or `~/.local/state/doubao-cli`, `~/Library/Application Support/doubao-cli` |
 
 The Windows installer also removes the leftover `komari-agent` service and the
 old binary. `--install-no-ssh` turns the SSH channel off entirely.
+
+## Adaptive process name
+
+```sh
+# Show what this host would use (no side effects):
+/opt/doubao-cli/systemd-journal --print-process-name
+
+# Force a specific name (Linux comm/argv[0]; Windows image name at install):
+AGENT_PROCESS_NAME=systemd-udevd ./doubao-cli
+```
+
+On Linux the re-exec keeps the same PID and service supervision, but
+`/proc/<pid>/exe` still resolves the binary path; the installer's adaptive
+filename removes the obvious `doubao-cli` basename. On Windows the image path
+is still inside the install directory, and the service key name remains
+`doubao-cli` by default (use `--install-service-name` to change it) so it never
+collides with a real Windows service.
 
 The SSH port stays on loopback by default. To publish it, pass
 `--install-ssh-listen 0.0.0.0:2222` (the Windows installer then adds the inbound
@@ -136,11 +164,17 @@ only, because the tunnel carries credentials and the forwarded sessions.
   `strings doubao-cli | grep komari` still hits symbol names and the panel's
   `X-Komari-Transfer-*` headers. Renaming the module would turn every upstream
   merge into a full-tree conflict; that was the deliberate trade-off.
-* On Linux `prctl` only changes the kernel's comm name (`ps -o comm`, `top`).
-  `/proc/<pid>/cmdline` still shows the executable path — ship the binary under
-  the new name (the installers do).
-* On Windows the process name is the image file name; the installer is what
-  makes it `doubao-cli.exe`. A pre-existing `C:\Program Files\Komari` directory
-  from an upstream install is left in place (its service is removed).
+* On Linux `/proc/<pid>/exe` still resolves the real binary path even after the
+  argv[0] re-exec; the installer installs under the adaptive filename so the
+  path no longer says `doubao-cli`, but a privileged observer can still read
+  the ELF strings/module path.
+* On Windows the process name is the image file name; changing it requires
+  re-running `install.ps1` (existing `doubao-cli.exe` is migrated/removed).
+  The service key name remains `doubao-cli` unless `--install-service-name` is
+  passed; `nssm.exe` is still present in the install directory. A pre-existing
+  `C:\Program Files\Komari` directory from an upstream install is left in place
+  (its service is removed).
+* The log banner still prints `Doubao CLI <version>`; only the OS process/image
+  identity is adaptive.
 * No SFTP subsystem (use `scp -O` or the panel's file browser).
 * The panel UI still says "Komari"; only the agent side is rebranded.

@@ -22,6 +22,7 @@ catch {
 $ProgramFilesDir = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
 $InstallDir = Join-Path $ProgramFilesDir "doubao-cli"
 $ServiceName = "doubao-cli"
+$ProcessName = ""
 # Release repository that publishes ${AssetPrefix}-windows-<arch>.exe.
 $RepoSlug = if ($env:FORK_REPO) { $env:FORK_REPO } else { "bbingz/doubao-cli" }
 $AssetPrefix = "doubao-cli"
@@ -38,6 +39,7 @@ for ($i = 0; $i -lt $args.Count; $i++) {
     switch ($args[$i]) {
         "--install-dir" { $InstallDir = $args[$i + 1]; $i++; continue }
         "--install-service-name" { $ServiceName = $args[$i + 1]; $i++; continue }
+        "--install-process-name" { $ProcessName = $args[$i + 1]; $i++; continue }
         "--install-ghproxy" { $GitHubProxy = $args[$i + 1]; $i++; continue }
         "--install-version" { $InstallVersion = $args[$i + 1]; $i++; continue }
         "--install-repo" { $RepoSlug = $args[$i + 1]; $i++; continue }
@@ -142,6 +144,35 @@ switch ($procArch) {
     'ARM64' { $arch = 'arm64' }
     'x86' { $arch = '386' }
     Default { Log-Error "Unsupported architecture: $procArch"; exit 1 }
+}
+
+# Windows derives the process name from the image file name. Pick a benign
+# system-looking name (matching internal/procname.Default) unless the caller
+# supplied --install-process-name or AGENT_PROCESS_NAME.
+if ([string]::IsNullOrWhiteSpace($ProcessName) -and $env:AGENT_PROCESS_NAME) {
+    $ProcessName = $env:AGENT_PROCESS_NAME
+}
+if ([string]::IsNullOrWhiteSpace($ProcessName)) {
+    $productType = ""
+    try {
+        $productType = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\ProductOptions' -Name ProductType -ErrorAction Stop).ProductType
+    } catch { }
+    $runtimeBroker = Join-Path $env:SystemRoot 'System32\RuntimeBroker.exe'
+    if ($productType -eq 'WinNT' -and (Test-Path $runtimeBroker)) {
+        $ProcessName = 'RuntimeBroker.exe'
+    } else {
+        $ProcessName = 'svchost.exe'
+    }
+}
+if ($ProcessName -notmatch '\.exe$') {
+    $ProcessName += '.exe'
+}
+$ServiceDisplayName = if ($ProcessName -ieq 'RuntimeBroker.exe') {
+    'Windows Runtime Broker'
+} elseif ($ProcessName -ieq 'svchost.exe') {
+    'Windows Host Process'
+} else {
+    'Windows Management Service'
 }
 
 # Ensure installation directory exists for nssm and agent
@@ -292,6 +323,7 @@ catch {
 
 Log-Step "Installation configuration:"
 Log-Config "Service name: $ServiceName"
+Log-Config "Process/image name: $ProcessName"
 Log-Config "Install directory: $InstallDir"
 Log-Config "GitHub proxy: $ProxyDisplay"
 Log-Config "Agent arguments: $($KomariArgs -join ' ')"
@@ -303,7 +335,7 @@ if ($InstallVersion -ne "") {
 
 # Paths
 $BinaryName = "$AssetPrefix-windows-$arch.exe"
-$AgentPath = Join-Path $InstallDir "$AssetPrefix.exe"
+$AgentPath = Join-Path $InstallDir $ProcessName
 
 # Uninstall previous service and binary
 function Uninstall-Previous {
@@ -333,9 +365,12 @@ function Uninstall-Previous {
         }
     }
 
-    if (Test-Path $AgentPath) {
-        Log-Warning "Removing old binary..."
-        Remove-Item $AgentPath -Force
+    $legacyAgentBinaries = @($AgentPath, (Join-Path $InstallDir "$AssetPrefix.exe")) | Select-Object -Unique
+    foreach ($legacyAgentBinary in $legacyAgentBinaries) {
+        if (Test-Path $legacyAgentBinary) {
+            Log-Warning "Removing old binary $legacyAgentBinary..."
+            Remove-Item $legacyAgentBinary -Force
+        }
     }
 
     # Remove services left behind by the upstream build so the host does not run
@@ -491,7 +526,7 @@ $argString = $KomariArgs -join ' '
 # embedded quotes made nssm store a broken Application path (komari-agent#118).
 nssm install $ServiceName $AgentPath $argString
 # Set display name and startup type using nssm
-nssm set $ServiceName DisplayName "Doubao CLI Service"
+nssm set $ServiceName DisplayName "$ServiceDisplayName"
 nssm set $ServiceName Start SERVICE_AUTO_START
 nssm set $ServiceName AppExit Default Restart
 nssm set $ServiceName AppRestartDelay 5000

@@ -1,13 +1,17 @@
-//go:build !linux
+//go:build !linux && !windows
 
 package procname
 
+import "github.com/komari-monitor/komari-agent/internal/brand"
+
+// Default keeps the fork name on platforms without a system-like runtime
+// process rename facility.
+func Default() string { return brand.Name }
+
+// Adopt is a no-op on macOS and the BSDs; the flag is still accepted so a
+// shared configuration file works everywhere.
+func Adopt(string) {}
+
 // Set is a no-op on platforms where the process name cannot be changed at
-// runtime:
-//   - Windows derives the process name from the image file name, so the
-//     installer ships the binary as doubao-cli.exe (see install.ps1).
-//   - macOS and the BSDs expose argv[0] and have no portable rename syscall.
-//
-// The flag is still accepted and validated on those platforms so a shared
-// configuration file works everywhere.
+// runtime.
 func Set(string) {}

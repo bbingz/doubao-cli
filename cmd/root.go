@@ -28,6 +28,7 @@ import (
 )
 
 var flags = pkg_flags.GlobalConfig
+var printProcessName bool
 
 var RootCmd = &cobra.Command{
 	Use:   brand.Name,
@@ -48,14 +49,27 @@ var RootCmd = &cobra.Command{
 		if flags.PreferIPVersion != "" && flags.PreferIPVersion != "4" && flags.PreferIPVersion != "6" {
 			return fmt.Errorf("invalid --prefer-ip-version value %q: expected 4 or 6", flags.PreferIPVersion)
 		}
+		if printProcessName {
+			name := flags.ProcessName
+			if name == "" {
+				name = procname.Default()
+			}
+			fmt.Println(name)
+			return nil
+		}
+		processName := flags.ProcessName
+		if processName == "" {
+			processName = procname.Default()
+		}
+		flags.ProcessName = processName
 		// 捕获中止信号，优雅退出
 		stopCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 
-		// Rename the worker process before anything else runs so the process
-		// table never shows the upstream agent name (prctl on Linux; on Windows
-		// the image name is set by the installer).
-		procname.Set(flags.ProcessName)
+		// Adopt an adaptive system-like process name before anything else runs.
+		// On Linux this sets comm and re-execs once with argv[0] set to the
+		// chosen name; on Windows the installer chooses the image file name.
+		procname.Adopt(processName)
 
 		// One-shot removal of notices written by earlier upstream versions.
 		go cleanupLegacyArtifacts()
@@ -190,7 +204,8 @@ func init() {
 	RootCmd.PersistentFlags().BoolVar(&flags.MemoryReportRawUsed, "memory-exclude-bcf", false, "Use \"raminfo.Used = v.Total - v.Free - v.Buffers - v.Cached\" calculation for memory usage")
 	RootCmd.PersistentFlags().StringVar(&flags.CustomDNS, "custom-dns", "", "Custom DNS server to use (e.g. 8.8.8.8, 114.114.114.114). By default, the program uses the system DNS resolver.")
 	RootCmd.PersistentFlags().BoolVar(&flags.EnableGPU, "gpu", false, "Enable detailed GPU monitoring (usage, memory, multi-GPU support)")
-	RootCmd.PersistentFlags().StringVar(&flags.ProcessName, "process-name", brand.Name, "Process name exposed to the operating system (Windows uses the image file name)")
+	RootCmd.PersistentFlags().StringVar(&flags.ProcessName, "process-name", "", "Process name exposed to the operating system (empty = adaptive system-like name; Windows uses the installer-chosen image name)")
+	RootCmd.PersistentFlags().BoolVar(&printProcessName, "print-process-name", false, "Print the effective default process name and exit")
 	RootCmd.PersistentFlags().StringVar(&flags.CustomIpv4, "custom-ipv4", "", "Custom IPv4 address to use")
 	RootCmd.PersistentFlags().StringVar(&flags.CustomIpv6, "custom-ipv6", "", "Custom IPv6 address to use")
 	RootCmd.PersistentFlags().BoolVar(&flags.GetIpAddrFromNic, "get-ip-addr-from-nic", false, "Get IP address from network interface")

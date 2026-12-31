@@ -68,12 +68,20 @@ The "Supported since" column shows the first release tag in which the option its
 | `enable_gpu` | `AGENT_ENABLE_GPU` | `--gpu` | Enable detailed GPU monitoring | `1.0.80` |
 | `disable_compression` | `AGENT_DISABLE_COMPRESSION` | `--disable-compression` | Disable v2 transport compression | `1.2.10` |
 | `prefer_ip_version` | `AGENT_PREFER_IP_VERSION` | `--prefer-ip-version` | Preferred IP version, `4` or `6` | Unreleased |
+| `process_name` | `AGENT_PROCESS_NAME` | `--process-name` | Process name; empty picks a host-adaptive system daemon name (Linux sets comm and re-execs argv[0]; Windows installer chooses the image name) | Unreleased |
 
 For the full parameter list, run:
 
 ```bash
 ./doubao-cli --help
 ```
+
+The default process name is no longer the distinctive `doubao-cli`: Linux
+chooses a benign daemon name already running on the host (inspect it with
+`--print-process-name`), while the Windows installer uses `RuntimeBroker.exe`
+on workstations or `svchost.exe` on servers (`--install-process-name`
+overrides it). Service key/unit names stay `doubao-cli` to avoid colliding
+with real system services. See [FORK.md](FORK.md).
 
 ## Manual Update
 
