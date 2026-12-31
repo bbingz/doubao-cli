@@ -14,15 +14,18 @@ import (
 func TestPipeTerminalCloseWithoutDraining(t *testing.T) {
 	var cmd *exec.Cmd
 	if runtime.GOOS == "windows" {
-		cmd = exec.Command("cmd.exe", "/c", "echo hello & ping -n 2 127.0.0.1 >nul")
+		cmd = exec.Command("cmd.exe", "/c", "echo hello")
 	} else {
-		cmd = exec.Command("sh", "-c", "echo hello; sleep 5")
+		cmd = exec.Command("sh", "-c", "echo hello")
 	}
 	configureChildProcess(cmd)
 	term, err := startPipeProcess(cmd)
 	if err != nil {
 		t.Fatalf("startPipeProcess: %v", err)
 	}
+	// Give the child time to write and os/exec's copy goroutine time to block
+	// on pw.Write (nobody reads t.out in this test).
+	time.Sleep(100 * time.Millisecond)
 	done := make(chan error, 1)
 	go func() { done <- term.Close() }()
 	select {

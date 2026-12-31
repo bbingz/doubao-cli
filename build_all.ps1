@@ -58,13 +58,27 @@ foreach ($goos in $osList) {
         $env:CGO_ENABLED = '0'
 
         & go build -buildvcs=false -trimpath -ldflags $ldflags -o "$outPath"
-        if ($LASTEXITCODE -eq 0) {
+        $stepOk = ($LASTEXITCODE -eq 0)
+        if ($stepOk) {
+            # go run must use the host toolchain, not the cross target env.
+            Remove-Item Env:GOOS -ErrorAction SilentlyContinue
+            Remove-Item Env:GOARCH -ErrorAction SilentlyContinue
+            Remove-Item Env:CGO_ENABLED -ErrorAction SilentlyContinue
             & go run ./tools/debrand.go $outPath | Out-Null
+            $stepOk = ($LASTEXITCODE -eq 0)
         }
-        if ($LASTEXITCODE -eq 0 -and $goos -eq 'darwin' -and -not (Get-Command codesign -ErrorAction SilentlyContinue)) {
-            Write-Host "WARNING: codesign unavailable; $binaryName is unsigned and Apple Silicon will SIGKILL it. Publish macOS artifacts from macOS/CI." -ForegroundColor Yellow
+        if ($stepOk -and $goos -eq 'darwin') {
+            if (Get-Command codesign -ErrorAction SilentlyContinue) {
+                & codesign --force --sign - $outPath | Out-Null
+                if ($LASTEXITCODE -ne 0) {
+                    Write-Host "codesign failed for $binaryName" -ForegroundColor $Red
+                    $stepOk = $false
+                }
+            } else {
+                Write-Host "WARNING: codesign unavailable; $binaryName is unsigned and Apple Silicon will SIGKILL it. Publish macOS artifacts from macOS/CI." -ForegroundColor Yellow
+            }
         }
-        if ($LASTEXITCODE -ne 0) {
+        if (-not $stepOk) {
             Write-Host "Failed to build for $goos/$goarch" -ForegroundColor $Red
             $failedBuilds += "$goos/$goarch"
         }

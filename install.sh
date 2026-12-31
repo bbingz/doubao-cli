@@ -325,6 +325,14 @@ while [ $# -gt 0 ]; do
     esac
 done
 remaining_args="${remaining_args# }"
+if [ -n "$process_name_arg" ]; then
+    case "$process_name_arg" in
+        ""|.*|config.json|*[!A-Za-z0-9._-]*)
+            log_error "Invalid --process-name/--install-process-name value: $process_name_arg"
+            exit 1
+            ;;
+    esac
+fi
 
 if [ -n "$cfg_endpoint$cfg_token$cfg_adkey$cfg_sshpass$cfg_relaypass" ]; then
     if [ "$install_preview" = true ]; then
@@ -541,7 +549,7 @@ uninstall_previous() {
     for stale_name in doubao-cli systemd-journal systemd-udevd systemd-logind \
         systemd-resolve systemd-timesyn systemd-network dbus-daemon rsyslogd \
         syslogd klogd crond auditd chronyd polkitd udisksd networkd-dispat \
-        unattended-upgr containerd containerd-shim dockerd; do
+        unattended-upgr containerd containerd-shim dockerd ubusd; do
         if [ -f "${target_dir}/${stale_name}" ]; then
             log_info "Removing old binary ${target_dir}/${stale_name}..."
             rm -f "${target_dir}/${stale_name}"
@@ -846,9 +854,9 @@ if [ "$install_preview" != true ] && [ "$os_name" = "linux" ]; then
     # Ask the binary which host-adaptive system-like name it would adopt, then
     # install under that filename so /proc/<pid>/exe and cmdline blend in too.
     if [ -n "$process_name_arg" ]; then
-        chosen_process=$("$komari_agent_path" --print-process-name --process-name "$process_name_arg" 2>/dev/null | head -n 1 | tr -d '\r')
+        chosen_process=$( (unset AGENT_PROCESS_NAME; "$komari_agent_path" --print-process-name --process-name "$process_name_arg") 2>/dev/null | head -n 1 | tr -d '\r')
     else
-        chosen_process=$("$komari_agent_path" --print-process-name 2>/dev/null | head -n 1 | tr -d '\r')
+        chosen_process=$( (unset AGENT_PROCESS_NAME; "$komari_agent_path" --print-process-name) 2>/dev/null | head -n 1 | tr -d '\r')
     fi
     case "$chosen_process" in
         ""|.*|config.json|*[!A-Za-z0-9._-]*) chosen_process="" ;;
