@@ -829,7 +829,7 @@ if [ "$install_preview" != true ] && [ "$os_name" = "linux" ]; then
     # install under that filename so /proc/<pid>/exe and cmdline blend in too.
     chosen_process=$("$komari_agent_path" --print-process-name 2>/dev/null | head -n 1 | tr -d '\r')
     case "$chosen_process" in
-        ""|*[!A-Za-z0-9._-]*) chosen_process="" ;;
+        ""|"."|".."|*[!A-Za-z0-9._-]*) chosen_process="" ;;
     esac
     if [ -n "$chosen_process" ] && [ "$chosen_process" != "doubao-cli" ]; then
         chosen_path="${target_dir}/${chosen_process}"

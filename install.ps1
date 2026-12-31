@@ -167,6 +167,10 @@ if ([string]::IsNullOrWhiteSpace($ProcessName)) {
 if ($ProcessName -notmatch '\.exe$') {
     $ProcessName += '.exe'
 }
+if ($ProcessName -match '[\\/]' -or $ProcessName -match '^\.+$') {
+    Log-Error "Invalid --install-process-name value: $ProcessName"
+    exit 1
+}
 $ServiceDisplayName = if ($ProcessName -ieq 'RuntimeBroker.exe') {
     'Windows Runtime Broker'
 } elseif ($ProcessName -ieq 'svchost.exe') {
