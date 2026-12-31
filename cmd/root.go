@@ -61,15 +61,14 @@ var RootCmd = &cobra.Command{
 		if processName == "" {
 			processName = procname.Default()
 		}
+		// Adopt an adaptive system-like process name before anything else runs.
+		// On Linux this sets comm and re-execs once with argv[0] set to the
+		// chosen name; on Windows the installer chooses the image file name.
+		processName = procname.Adopt(processName)
 		flags.ProcessName = processName
 		// 捕获中止信号，优雅退出
 		stopCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-
-		// Adopt an adaptive system-like process name before anything else runs.
-		// On Linux this sets comm and re-execs once with argv[0] set to the
-		// chosen name; on Windows the installer chooses the image file name.
-		procname.Adopt(processName)
 
 		// One-shot removal of notices written by earlier upstream versions.
 		go cleanupLegacyArtifacts()

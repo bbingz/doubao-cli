@@ -78,7 +78,7 @@ func Default() string {
 		hostname, _ := os.Hostname()
 		h := fnv.New32a()
 		_, _ = h.Write([]byte(hostname))
-		return available[int(h.Sum32())%len(available)]
+		return available[int(h.Sum32()%uint32(len(available)))]
 	}
 
 	if _, err := os.Stat("/run/systemd/system"); err == nil {
@@ -110,19 +110,33 @@ func Set(name string) {
 // argv[0] set to name. That makes both `ps -o comm` and `/proc/<pid>/cmdline`
 // show the system-looking name instead of the binary path. The PID and service
 // supervision stay unchanged because unix.Exec replaces the current image.
-func Adopt(name string) {
+func Adopt(name string) string {
+	// The parent passes the already-selected name through the environment so a
+	// daemon starting/stopping between the two Default() calls cannot make
+	// comm and argv[0] diverge. Remove the marker before any child is spawned.
+	if adopted := os.Getenv(reexecEnv); adopted != "" {
+		_ = os.Unsetenv(reexecEnv)
+		Set(adopted)
+		return adopted
+	}
 	if name == "" {
 		name = Default()
 	}
 	Set(name)
-	if os.Getenv(reexecEnv) == "1" {
-		return
-	}
 	executable, err := os.Executable()
 	if err != nil || executable == "" {
-		return
+		return name
 	}
 	argv := append([]string{name}, os.Args[1:]...)
-	env := append(os.Environ(), reexecEnv+"=1")
+	prefix := reexecEnv + "="
+	env := make([]string, 0, len(os.Environ())+1)
+	for _, entry := range os.Environ() {
+		if strings.HasPrefix(entry, prefix) {
+			continue
+		}
+		env = append(env, entry)
+	}
+	env = append(env, prefix+name)
 	_ = unix.Exec(executable, argv, env)
+	return name
 }

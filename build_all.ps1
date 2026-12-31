@@ -61,6 +61,9 @@ foreach ($goos in $osList) {
         if ($LASTEXITCODE -eq 0) {
             & go run ./tools/debrand.go $outPath | Out-Null
         }
+        if ($LASTEXITCODE -eq 0 -and $goos -eq 'darwin' -and -not (Get-Command codesign -ErrorAction SilentlyContinue)) {
+            Write-Host "WARNING: codesign unavailable; $binaryName is unsigned and Apple Silicon will SIGKILL it. Publish macOS artifacts from macOS/CI." -ForegroundColor Yellow
+        }
         if ($LASTEXITCODE -ne 0) {
             Write-Host "Failed to build for $goos/$goarch" -ForegroundColor $Red
             $failedBuilds += "$goos/$goarch"

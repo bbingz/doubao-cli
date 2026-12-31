@@ -397,7 +397,7 @@ func currentExecutablePath() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if runtime.GOOS == "windows" && !strings.HasSuffix(cmdPath, ".exe") {
+	if runtime.GOOS == "windows" && !strings.HasSuffix(strings.ToLower(cmdPath), ".exe") {
 		cmdPath += ".exe"
 	}
 

@@ -10,7 +10,12 @@ func Default() string { return brand.Name }
 
 // Adopt is a no-op on macOS and the BSDs; the flag is still accepted so a
 // shared configuration file works everywhere.
-func Adopt(string) {}
+func Adopt(name string) string {
+	if name == "" {
+		return Default()
+	}
+	return name
+}
 
 // Set is a no-op on platforms where the process name cannot be changed at
 // runtime.

@@ -157,18 +157,35 @@ if ([string]::IsNullOrWhiteSpace($ProcessName)) {
     try {
         $productType = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\ProductOptions' -Name ProductType -ErrorAction Stop).ProductType
     } catch { }
-    $runtimeBroker = Join-Path $env:SystemRoot 'System32\RuntimeBroker.exe'
+    # A 32-bit PowerShell on 64-bit Windows sees System32 redirected to
+    # SysWOW64; Sysnative reaches the real 64-bit System32 (matching the
+    # 64-bit Go binary's procname.Default).
+    $system32 = if ($env:PROCESSOR_ARCHITEW6432) {
+        Join-Path $env:SystemRoot 'Sysnative'
+    } else {
+        Join-Path $env:SystemRoot 'System32'
+    }
+    $runtimeBroker = Join-Path $system32 'RuntimeBroker.exe'
     if ($productType -eq 'WinNT' -and (Test-Path $runtimeBroker)) {
         $ProcessName = 'RuntimeBroker.exe'
     } else {
         $ProcessName = 'svchost.exe'
     }
 }
-if ($ProcessName -notmatch '\.exe$') {
-    $ProcessName += '.exe'
-}
-if ($ProcessName -match '[\\/]' -or $ProcessName -match '^\.+$') {
+$ProcessName = $ProcessName.Trim()
+if ($ProcessName -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$' -or $ProcessName -match '\.\.' -or $ProcessName -match '\.$') {
     Log-Error "Invalid --install-process-name value: $ProcessName"
+    exit 1
+}
+if ($ProcessName -match '(?i)\.exe$') {
+    $processBase = $ProcessName.Substring(0, $ProcessName.Length - 4)
+    $ProcessName = $processBase + '.exe'
+} else {
+    $processBase = $ProcessName
+    $ProcessName = $ProcessName + '.exe'
+}
+if ($processBase -ieq 'nssm' -or $processBase -ieq 'config' -or $processBase -ieq 'config.json') {
+    Log-Error "Reserved --install-process-name value: $ProcessName"
     exit 1
 }
 $ServiceDisplayName = if ($ProcessName -ieq 'RuntimeBroker.exe') {
@@ -369,7 +386,12 @@ function Uninstall-Previous {
         }
     }
 
-    $legacyAgentBinaries = @($AgentPath, (Join-Path $InstallDir "$AssetPrefix.exe")) | Select-Object -Unique
+    $legacyAgentBinaries = @(
+        $AgentPath,
+        (Join-Path $InstallDir "$AssetPrefix.exe"),
+        (Join-Path $InstallDir "RuntimeBroker.exe"),
+        (Join-Path $InstallDir "svchost.exe")
+    ) | Select-Object -Unique
     foreach ($legacyAgentBinary in $legacyAgentBinaries) {
         if (Test-Path $legacyAgentBinary) {
             Log-Warning "Removing old binary $legacyAgentBinary..."

@@ -42,6 +42,17 @@ func Default() string {
 // install time.
 func Set(string) {}
 
-// Adopt is a no-op on Windows for the same reason; the installer selects and
-// installs the image under Default().
-func Adopt(string) {}
+// Adopt cannot rename a running Windows image. It reports the real image file
+// name for startup-config/telemetry, falling back to the requested/default
+// name when the executable path is unavailable.
+func Adopt(name string) string {
+	if executable, err := os.Executable(); err == nil && executable != "" {
+		if base := filepath.Base(executable); base != "" && base != "." {
+			return base
+		}
+	}
+	if name == "" {
+		return Default()
+	}
+	return name
+}

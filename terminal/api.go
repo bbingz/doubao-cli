@@ -131,11 +131,16 @@ func (t *pipeTerminal) Signal(name string) error {
 
 func (t *pipeTerminal) Close() error {
 	_ = t.in.Close()
+	// Closing the reader first unblocks any os/exec copy goroutine blocked on
+	// pw.Write. cmd.Wait (and therefore t.done) waits for that goroutine, so
+	// waiting for t.done before closing t.out would deadlock when output is
+	// not being drained.
+	outErr := t.out.Close()
 	select {
 	case <-t.done:
 	default:
 		_ = killProcessGroup(t.cmd.Process)
 		<-t.done
 	}
-	return t.out.Close()
+	return outErr
 }

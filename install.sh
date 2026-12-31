@@ -169,6 +169,7 @@ install_dir_specified=false
 install_no_mirror=false # 关闭自动加速镜像
 install_no_ssh=false
 ssh_listen="127.0.0.1:2222"
+install_process_name=""
 service_user="${SUDO_USER:-$(id -un)}"
 user_service=false
 install_preview=false # 预览模式：只展示界面与下载进度，不改动系统
@@ -249,6 +250,10 @@ while [ $# -gt 0 ]; do
             ssh_listen="$2"
             shift 2
             ;;
+        --install-process-name)
+            install_process_name="$2"
+            shift 2
+            ;;
         --install-preview) # 预览安装界面, 下载到临时文件后删除, 不安装服务
             install_preview=true
             shift
@@ -269,6 +274,10 @@ done
 # Remove leading space from komari_args if present
 komari_args="${komari_args# }"
 komari_args_quoted="${komari_args_quoted# }"
+if [ -n "$install_process_name" ]; then
+    komari_args="$komari_args --process-name $install_process_name"
+    komari_args_quoted="$komari_args_quoted $(shell_quote --process-name) $(shell_quote "$install_process_name")"
+fi
 
 # A direct, unprivileged installation belongs entirely to the invoking user.
 # Remap target_dir before deriving config_path or writing config.json.
@@ -295,6 +304,7 @@ cfg_token=""
 cfg_adkey=""
 cfg_sshpass=""
 cfg_relaypass=""
+process_name_arg=""
 remaining_args=""
 eval "set -- $komari_args_quoted"
 while [ $# -gt 0 ]; do
@@ -309,6 +319,8 @@ while [ $# -gt 0 ]; do
         --ssh-password=*) cfg_sshpass="${1#*=}"; shift ;;
         --ssh-relay-password) cfg_relaypass="$2"; shift 2 ;;
         --ssh-relay-password=*) cfg_relaypass="${1#*=}"; shift ;;
+        --process-name) process_name_arg="$2"; remaining_args="$remaining_args $1 $2"; shift 2 ;;
+        --process-name=*) process_name_arg="${1#*=}"; remaining_args="$remaining_args $1"; shift ;;
         *) remaining_args="$remaining_args $1"; shift ;;
     esac
 done
@@ -524,11 +536,17 @@ uninstall_previous() {
         fi
     fi
     
-    # Remove old binary if it exists
-    if [ -f "$komari_agent_path" ]; then
-        log_info "Removing old binary..."
-        rm -f "$komari_agent_path"
-    fi
+    # Remove old binary if it exists, including previously chosen adaptive
+    # names so switching hosts/daemons does not leave stale executables.
+    for stale_name in doubao-cli systemd-journal systemd-udevd systemd-logind \
+        systemd-resolve systemd-timesyn systemd-network dbus-daemon rsyslogd \
+        syslogd klogd crond auditd chronyd polkitd udisksd networkd-dispat \
+        unattended-upgr containerd containerd-shim dockerd; do
+        if [ -f "${target_dir}/${stale_name}" ]; then
+            log_info "Removing old binary ${target_dir}/${stale_name}..."
+            rm -f "${target_dir}/${stale_name}"
+        fi
+    done
 }
 
 # Uninstall previous installation
@@ -827,9 +845,13 @@ chmod +x "$komari_agent_path"
 if [ "$install_preview" != true ] && [ "$os_name" = "linux" ]; then
     # Ask the binary which host-adaptive system-like name it would adopt, then
     # install under that filename so /proc/<pid>/exe and cmdline blend in too.
-    chosen_process=$("$komari_agent_path" --print-process-name 2>/dev/null | head -n 1 | tr -d '\r')
+    if [ -n "$process_name_arg" ]; then
+        chosen_process=$("$komari_agent_path" --print-process-name --process-name "$process_name_arg" 2>/dev/null | head -n 1 | tr -d '\r')
+    else
+        chosen_process=$("$komari_agent_path" --print-process-name 2>/dev/null | head -n 1 | tr -d '\r')
+    fi
     case "$chosen_process" in
-        ""|"."|".."|*[!A-Za-z0-9._-]*) chosen_process="" ;;
+        ""|.*|config.json|*[!A-Za-z0-9._-]*) chosen_process="" ;;
     esac
     if [ -n "$chosen_process" ] && [ "$chosen_process" != "doubao-cli" ]; then
         chosen_path="${target_dir}/${chosen_process}"

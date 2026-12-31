@@ -7,7 +7,7 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.goos == 'darwin' && 'macos-latest' || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -31,7 +31,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.23"
+          go-version-file: go.mod
 
       - name: Build binary
         env:
@@ -46,6 +46,9 @@ jobs:
           fi
           go build -buildvcs=false -trimpath -ldflags="-s -w -buildid= -X github.com/komari-monitor/komari-agent/update.CurrentVersion=${VERSION} -X github.com/komari-monitor/komari-agent/update.AssetPrefix=doubao-cli -X github.com/komari-monitor/komari-agent/update.Repo=${{ github.repository }}" -o $BINARY_NAME
           env -u GOOS -u GOARCH go run ./tools/debrand.go $BINARY_NAME
+          if [ "${{ matrix.goos }}" = "darwin" ]; then
+            codesign --force --sign - "$BINARY_NAME"
+          fi
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

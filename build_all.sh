@@ -66,7 +66,13 @@ for GOOS in "${OS_LIST[@]}"; do
       # Equal-length patching invalidates the linker's ad-hoc Mach-O signature;
       # Apple Silicon refuses to run such a binary (SIGKILL). Re-sign ad-hoc
       # after debrand so the macOS artifacts remain runnable.
-      if [ "$GOOS" = "darwin" ] && command -v codesign >/dev/null 2>&1; then
+      if [ "$GOOS" = "darwin" ]; then
+        if ! command -v codesign >/dev/null 2>&1; then
+          echo -e "${RED}codesign not found: refusing to emit unsigned $BINARY_NAME (Apple Silicon SIGKILLs it)${NC}"
+          rm -f "./build/$BINARY_NAME"
+          FAILED_BUILDS+=("$GOOS/$GOARCH (codesign unavailable)")
+          continue
+        fi
         if ! codesign --force --sign - "./build/$BINARY_NAME" >/dev/null 2>&1; then
           echo -e "${RED}codesign failed for $BINARY_NAME${NC}"
           rm -f "./build/$BINARY_NAME"
