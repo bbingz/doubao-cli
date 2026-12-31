@@ -31,6 +31,12 @@ func NewShell(cols, rows int) (Terminal, error) {
 func NewExec(command string) (Terminal, error) {
 	cmd := exec.Command(shellPath(), shellExecuteFlag(), command)
 	configureChildProcess(cmd)
+	return startPipeProcess(cmd)
+}
+
+// startPipeProcess starts cmd with its stdio wired to a pipeTerminal. The
+// caller configures the command (see configureChildProcess) before calling.
+func startPipeProcess(cmd *exec.Cmd) (*pipeTerminal, error) {
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -44,6 +50,7 @@ func NewExec(command string) (Terminal, error) {
 		_ = pr.Close()
 		return nil, err
 	}
+	attachChildProcess(cmd)
 
 	t := &pipeTerminal{cmd: cmd, in: in, out: pr, done: make(chan struct{})}
 	go func() {
@@ -115,6 +122,10 @@ func (t *pipeTerminal) CloseWrite() error {
 }
 
 func (t *pipeTerminal) Signal(name string) error {
+	// Pipe mode has no console to deliver Ctrl-C to; writing 0x03 into stdin
+	// would only inject a literal byte into the shell's input stream, so every
+	// signal ends the process tree (taskkill /T on Windows, process group kill
+	// elsewhere).
 	return signalProcessGroup(t.cmd.Process, name)
 }
 

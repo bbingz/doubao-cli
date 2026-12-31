@@ -14,6 +14,10 @@ func configureChildProcess(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 
+// attachChildProcess has nothing to do on Unix: the process group created by
+// configureChildProcess already ties the child to the agent's lifetime.
+func attachChildProcess(*exec.Cmd) {}
+
 func signalProcessGroup(p *os.Process, name string) error {
 	if p == nil {
 		return os.ErrProcessDone

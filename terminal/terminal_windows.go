@@ -5,22 +5,43 @@ package terminal
 import (
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/UserExistsError/conpty"
+	"golang.org/x/sys/windows"
 )
 
-func newTerminalImpl(opts StartOptions) (*terminalImpl, error) {
-	// 查找 shell
-	shell, err := exec.LookPath("powershell.exe")
-	if err != nil || shell == "" {
-		shell = "cmd.exe"
+// windowsBuildNumber returns the real OS build number. RtlGetVersion is used
+// instead of GetVersionEx because the latter lies (it reports 6.2) unless the
+// binary carries a compatibility manifest.
+func windowsBuildNumber() uint32 {
+	if version := windows.RtlGetVersion(); version != nil {
+		return version.BuildNumber
 	}
-	if shell == "" {
-		return nil, fmt.Errorf("no supported shell found")
+	return 0
+}
+
+// windowsShell returns the interactive shell: PowerShell when it is installed,
+// otherwise cmd.exe.
+func windowsShell() (string, error) {
+	if shell, err := exec.LookPath("powershell.exe"); err == nil && shell != "" {
+		return shell, nil
+	}
+	if shell, err := exec.LookPath("cmd.exe"); err == nil && shell != "" {
+		return shell, nil
+	}
+	return "", fmt.Errorf("no supported shell found")
+}
+
+func newTerminalImpl(opts StartOptions) (*terminalImpl, error) {
+	shell, err := windowsShell()
+	if err != nil {
+		return nil, err
 	}
 
 	// 获取工作目录
@@ -29,6 +50,16 @@ func newTerminalImpl(opts StartOptions) (*terminalImpl, error) {
 		workingDir = filepath.Dir(executable)
 	}
 	workingDir = resolveStartWorkingDir(opts.Cwd, workingDir)
+
+	// ConPTY only exists on build 17763+ (Windows 10 1809 / Server 2019).
+	// Decide up front on old systems instead of calling conpty.Start, which
+	// can only fail there: the failed attempt wastes a process and gives the
+	// operator no hint about why the session is degraded.
+	build := windowsBuildNumber()
+	if !conptySupported(build) {
+		log.Printf("terminal: pipe (build=%d, no ConPTY)", build)
+		return newPipeTerminalImpl(shell, workingDir)
+	}
 
 	launch := prepareShellIntegration(shell, os.Environ(), opts.ShellIntegration)
 	commandLine := launch.cmdline
@@ -43,8 +74,12 @@ func newTerminalImpl(opts StartOptions) (*terminalImpl, error) {
 		tty, err = conpty.Start(shell, conpty.ConPtyWorkDir(workingDir))
 	}
 	if err != nil {
-		return nil, fmt.Errorf("failed to start conpty: %v", err)
+		// New enough build but ConPTY still unavailable (stripped server
+		// image, missing conhost, broken console host). Same fallback.
+		log.Printf("terminal: pipe (build=%d, conpty start failed: %v)", build, err)
+		return newPipeTerminalImpl(shell, workingDir)
 	}
+	log.Printf("terminal: conpty")
 
 	// 设置初始终端大小
 	tty.Resize(80, 24)
@@ -62,6 +97,39 @@ func newTerminalImpl(opts StartOptions) (*terminalImpl, error) {
 			shellIntegration: shellIntegration,
 		},
 	}, nil
+}
+
+// newPipeTerminalImpl wraps the pipe shell into the shared terminalImpl shape.
+func newPipeTerminalImpl(shell, workingDir string) (*terminalImpl, error) {
+	term, err := newPipeShell(shell, workingDir)
+	if err != nil {
+		return nil, err
+	}
+	return &terminalImpl{shell: shell, workingDir: workingDir, term: term}, nil
+}
+
+// newPipeShell starts shell on plain stdio pipes: the degraded terminal used
+// when ConPTY is not available. No resize support and no console control
+// events, but it is enough for an interactive prompt on the panel.
+func newPipeShell(shell, workingDir string) (*pipeTerminal, error) {
+	// Pipe mode has no console, so PowerShell projects its output in the OEM
+	// code page (936 on zh-CN) while the panel decodes UTF-8 -> mojibake.
+	// Force the managed encodings and the console code page before the prompt.
+	name := strings.ToLower(filepath.Base(shell))
+	var args []string
+	switch name {
+	case "powershell.exe", "pwsh.exe":
+		args = []string{"-NoLogo", "-NoProfile", "-NoExit", "-Command",
+			"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8; chcp 65001 > $null"}
+	case "cmd.exe":
+		args = []string{"/k", "chcp 65001>nul"}
+	}
+	cmd := exec.Command(shell, args...)
+	cmd.Dir = workingDir
+	// configureChildProcess + attachChildProcess put the shell into the
+	// agent's job object, so it dies with the agent even on a hard kill.
+	configureChildProcess(cmd)
+	return startPipeProcess(cmd)
 }
 
 type windowsTerminal struct {
