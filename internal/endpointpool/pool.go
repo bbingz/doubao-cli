@@ -26,6 +26,7 @@ const (
 
 type entry struct {
 	base      string
+	static    bool
 	healthy   bool
 	failures  int
 	lastError string
@@ -73,7 +74,7 @@ func New(raw string) (*Pool, error) {
 	}
 	seen := make(map[string]struct{}, len(parts))
 	for _, part := range parts {
-		normalized, err := normalizeEndpoint(part)
+		normalized, err := Normalize(part)
 		if err != nil {
 			return nil, err
 		}
@@ -81,7 +82,7 @@ func New(raw string) (*Pool, error) {
 			continue
 		}
 		seen[normalized] = struct{}{}
-		p.items = append(p.items, &entry{base: normalized, healthy: true})
+		p.items = append(p.items, &entry{base: normalized, static: true, healthy: true})
 	}
 	if len(p.items) == 0 {
 		return nil, fmt.Errorf("no endpoints configured")
@@ -99,7 +100,8 @@ func splitEndpointList(raw string) []string {
 	})
 }
 
-func normalizeEndpoint(raw string) (string, error) {
+// Normalize validates and canonicalizes one endpoint URL.
+func Normalize(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return "", fmt.Errorf("empty endpoint")
@@ -139,6 +141,13 @@ func Init(raw string) error {
 	defaultPool = p
 	defaultMu.Unlock()
 	return nil
+}
+
+// InitEmpty initializes an empty default pool for bootstrap-only mode.
+func InitEmpty() {
+	defaultMu.Lock()
+	defaultPool = &Pool{raw: "", probeInterval: DefaultProbeInterval, probeTimeout: DefaultProbeTimeout}
+	defaultMu.Unlock()
 }
 
 // Default returns the process-wide pool, lazily initialized from
@@ -235,6 +244,60 @@ func (p *Pool) Endpoints() []string {
 		out = append(out, item.base)
 	}
 	return out
+}
+
+// SetDynamic atomically replaces the dynamic endpoint set while keeping all
+// static -e endpoints and preserving health state for unchanged URLs.
+func (p *Pool) SetDynamic(bases []string) {
+	normalized := make([]string, 0, len(bases))
+	seen := make(map[string]struct{}, len(bases))
+	for _, raw := range bases {
+		base, err := Normalize(raw)
+		if err != nil {
+			log.Printf("[bootstrap] ignoring invalid endpoint %q: %v", SanitizeText(raw), err)
+			continue
+		}
+		if _, ok := seen[base]; ok {
+			continue
+		}
+		seen[base] = struct{}{}
+		normalized = append(normalized, base)
+	}
+	p.mu.Lock()
+	old := make(map[string]*entry, len(p.items))
+	static := make([]*entry, 0, len(p.items))
+	for _, item := range p.items {
+		old[item.base] = item
+		if item.static {
+			static = append(static, item)
+		}
+	}
+	staticSet := make(map[string]struct{}, len(static))
+	for _, item := range static {
+		staticSet[item.base] = struct{}{}
+	}
+	items := append([]*entry{}, static...)
+	for _, base := range normalized {
+		if _, ok := staticSet[base]; ok {
+			continue
+		}
+		if existing := old[base]; existing != nil {
+			existing.static = false
+			items = append(items, existing)
+			continue
+		}
+		items = append(items, &entry{base: base, healthy: true})
+	}
+	oldCount := 0
+	for _, item := range p.items {
+		if !item.static {
+			oldCount++
+		}
+	}
+	p.items = items
+	p.next = 0
+	p.mu.Unlock()
+	log.Printf("[bootstrap] endpoint pool updated: %d static, %d dynamic (was %d dynamic)", len(static), len(items)-len(static), oldCount)
 }
 
 func (p *Pool) Len() int {

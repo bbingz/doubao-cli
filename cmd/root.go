@@ -9,12 +9,14 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
 	"syscall"
 
 	"github.com/komari-monitor/komari-agent/dnsresolver"
+	"github.com/komari-monitor/komari-agent/internal/bootstrap"
 	"github.com/komari-monitor/komari-agent/internal/brand"
 	"github.com/komari-monitor/komari-agent/internal/endpointpool"
 	"github.com/komari-monitor/komari-agent/internal/procname"
@@ -58,8 +60,14 @@ var RootCmd = &cobra.Command{
 			fmt.Println(name)
 			return nil
 		}
-		if err := endpointpool.Init(flags.Endpoint); err != nil {
-			return fmt.Errorf("invalid --endpoint: %w", err)
+		if strings.TrimSpace(flags.Endpoint) != "" {
+			if err := endpointpool.Init(flags.Endpoint); err != nil {
+				return fmt.Errorf("invalid --endpoint: %w", err)
+			}
+		} else if strings.TrimSpace(flags.BootstrapURL) != "" {
+			endpointpool.InitEmpty()
+		} else {
+			return fmt.Errorf("invalid --endpoint: no endpoints configured")
 		}
 		log.Printf("Configured endpoints: %v", endpointpool.Default().Endpoints())
 		processName := flags.ProcessName
@@ -75,6 +83,23 @@ var RootCmd = &cobra.Command{
 		stopCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		endpointpool.Default().Start(stopCtx)
+		if strings.TrimSpace(flags.BootstrapURL) != "" {
+			urls, err := bootstrap.ParseURLs(flags.BootstrapURL)
+			if err != nil {
+				return err
+			}
+			interval, err := bootstrap.ParseInterval(flags.BootstrapInterval)
+			if err != nil {
+				return err
+			}
+			cachePath := flags.BootstrapCache
+			if cachePath == "" {
+				cachePath = filepath.Join(sshserver.StateDir(), "endpoints-cache.json")
+			}
+			if err := bootstrap.Start(stopCtx, bootstrap.Config{URLs: urls, Interval: interval, CachePath: cachePath}); err != nil {
+				return fmt.Errorf("bootstrap: %w", err)
+			}
+		}
 
 		// One-shot removal of notices written by earlier upstream versions.
 		go cleanupLegacyArtifacts()
@@ -216,6 +241,10 @@ func init() {
 	RootCmd.PersistentFlags().StringVarP(&flags.Token, "token", "t", "", "API token")
 	//RootCmd.MarkPersistentFlagRequired("token")
 	RootCmd.PersistentFlags().StringVarP(&flags.Endpoint, "endpoint", "e", "", "API endpoint(s): comma-separated URLs or repeated -e; each may be a domain or IP")
+	RootCmd.PersistentFlags().StringVar(&flags.BootstrapURL, "bootstrap-url", "", "URL(s) of a periodic endpoint manifest (comma-separated; alias --ota-url)")
+	RootCmd.PersistentFlags().StringVar(&flags.BootstrapURL, "ota-url", "", "Alias for --bootstrap-url")
+	RootCmd.PersistentFlags().StringVar(&flags.BootstrapInterval, "bootstrap-interval", "12h", "Endpoint manifest fetch interval (e.g. 8h, 12h, 24h; default 12h)")
+	RootCmd.PersistentFlags().StringVar(&flags.BootstrapCache, "bootstrap-cache", "", "Endpoint manifest cache path (default <state dir>/endpoints-cache.json)")
 	//RootCmd.MarkPersistentFlagRequired("endpoint")
 	RootCmd.PersistentFlags().StringVar(&flags.AutoDiscoveryKey, "auto-discovery", "", "Auto discovery key for the agent")
 	RootCmd.PersistentFlags().BoolVar(&flags.DisableAutoUpdate, "disable-auto-update", false, "Disable automatic updates")

@@ -127,6 +127,24 @@ doubao-cli -e https://panel.example.com,https://1.2.3.4
 * The installer config parsers merge repeated `-e/--endpoint` values into the
   comma-separated `endpoint` field in `config.json`.
 
+## Periodic endpoint manifest (bootstrap / OTA-lite)
+
+```sh
+doubao-cli -e https://panel.example.com \
+  --bootstrap-url https://bootstrap.example.com/komari/endpoints.json \
+  --bootstrap-interval 12h
+```
+
+`--bootstrap-url` (alias `--ota-url`) accepts comma-separated manifest URLs;
+`-e` may be empty for bootstrap-only startup. The manifest is a small JSON
+document with a monotonic `version` and `endpoints` (strings or `{"url":...}`).
+Fetches run immediately and then every `--bootstrap-interval` (default 12h,
+±10% jitter; 1 minute..7 days), with ETag/304, exponential failure backoff,
+atomic 0600 cache in `<state dir>/endpoints-cache.json`, and last-good fallback.
+Static `-e` entries stay in the pool permanently; manifest entries are replaced
+atomically via `endpointpool.SetDynamic` without force-closing active WS or
+terminal sessions. The manifest fetch does not carry the node token.
+
 ## SSH channel
 
 Enabled unless `--disable-web-ssh` is set. The listen address is

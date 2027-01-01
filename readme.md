@@ -24,6 +24,41 @@ agent 参数可以通过命令行参数、环境变量或 JSON 配置文件传�
 
 Agent 会对健康端点做 HTTP 请求轮询、WebSocket 断线重连时轮换端点；连接失败或 5xx 会立即标记该端点不可用并切换下一个，后台每 15 秒请求 `/api/version` 探测（不跟随重定向；5xx 视为不可用），恢复后自动重新纳入。裸域名/IP 未写 scheme 时默认 `https://`。
 
+### 定期拉取回联地址（bootstrap / OTA-lite）
+
+Agent 可以按固定周期（默认 12h，可设 8h/12h/24h 或任意 Go duration）从 URL 拉取 JSON 端点清单，动态合并到端点池：
+
+```bash
+./doubao-cli -e https://panel.example.com \
+  --bootstrap-url https://bootstrap.example.com/komari/endpoints.json \
+  --bootstrap-interval 12h \
+  --token "your-token"
+```
+
+- `--bootstrap-url` / `--ota-url`：清单 URL，可逗号分隔多个；也可以不填 `-e`，只靠清单启动（首次成功前会持续重试）。
+- `--bootstrap-interval`：`8h`、`12h`、`24h`、`30m` 或纯数字小时；范围 1 分钟～7 天，带 ±10% 抖动。
+- `--bootstrap-cache`：缓存路径，默认 `<state dir>/endpoints-cache.json`（0600，原子写）。
+- 静态 `-e` 始终保留作为兜底；清单端点作为动态端点加入轮询；清单刷新不会强制断开现有 WS/terminal，新请求/重连使用新池。
+- 失败保留旧动态清单 + 静态端点，按 1m→2m→…→1h 退避重试；支持 `ETag`/`If-None-Match` 304。
+- 清单版本号回退会被拒绝；`expires_at` 过期只打警告并按最后已知配置继续用（可用性优先）。
+
+清单示例（`endpoints` 支持字符串或 `{"url":"..."}` 对象）：
+
+```json
+{
+  "version": 1,
+  "issued_at": "2027-01-01T00:00:00Z",
+  "expires_at": "2027-01-02T00:00:00Z",
+  "endpoints": [
+    "https://panel.example.com",
+    "https://relay1.example.com",
+    {"url": "http://203.0.113.10:80"}
+  ]
+}
+```
+
+`--bootstrap-url` 也可以放到 CF 后的静态对象/独立域名；建议响应带 `ETag`、短缓存或 `Cache-Control: no-cache`，并确保 `/api/clients*` 不被 CF Challenge/缓存拦截。
+
 使用环境变量：
 
 ```bash

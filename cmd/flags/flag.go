@@ -6,7 +6,10 @@ type Config struct {
 	DisableWebSsh       bool    `json:"disable_web_ssh" env:"AGENT_DISABLE_WEB_SSH"`               // 禁用远程控制（web ssh、rce 与内置 SSH 通道）
 	MemoryModeAvailable bool    `json:"memory_mode_available" env:"AGENT_MEMORY_MODE_AVAILABLE"`   // [deprecated] 已弃用，请使用 MemoryIncludeCache
 	Token               string  `json:"token" env:"AGENT_TOKEN"`                                   // Token
-	Endpoint            string  `json:"endpoint" env:"AGENT_ENDPOINT"`                             // 面板地址
+	Endpoint            string  `json:"endpoint" env:"AGENT_ENDPOINT"`                             // 面板地址（可逗号分隔多端点）
+	BootstrapURL        string  `json:"bootstrap_url" env:"AGENT_BOOTSTRAP_URL"`                   // 定期拉取回联地址清单的 URL（可逗号分隔多个）
+	BootstrapInterval   string  `json:"bootstrap_interval" env:"AGENT_BOOTSTRAP_INTERVAL"`         // 拉取周期，如 8h/12h/24h，默认 12h
+	BootstrapCache      string  `json:"bootstrap_cache" env:"AGENT_BOOTSTRAP_CACHE"`               // 清单缓存文件路径
 	Interval            float64 `json:"interval" env:"AGENT_INTERVAL"`                             // 数据采集间隔，单位秒
 	IgnoreUnsafeCert    bool    `json:"ignore_unsafe_cert" env:"AGENT_IGNORE_UNSAFE_CERT"`         // 忽略不安全的证书
 	MaxRetries          int     `json:"max_retries" env:"AGENT_MAX_RETRIES"`                       // 最大重试次数

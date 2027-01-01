@@ -24,6 +24,41 @@ Multiple endpoints (domains and IPs can be mixed; comma-separated or repeated `-
 
 HTTP requests round-robin across healthy endpoints; WebSocket reconnects rotate endpoints; connect failures/5xx immediately mark an endpoint unhealthy and fail over to the next. A background HTTP `/api/version` probe runs every 15s (redirects not followed; 5xx marks unhealthy) and restores recovered endpoints automatically. A bare host/IP without a scheme defaults to `https://`.
 
+### Periodic endpoint manifest (bootstrap / OTA-lite)
+
+The agent can fetch a JSON endpoint list periodically (default 12h; supports `8h`, `12h`, `24h`, or any Go duration) and merge it into the endpoint pool:
+
+```bash
+./doubao-cli -e https://panel.example.com \
+  --bootstrap-url https://bootstrap.example.com/komari/endpoints.json \
+  --bootstrap-interval 12h \
+  --token "your-token"
+```
+
+- `--bootstrap-url` / `--ota-url`: manifest URL(s), comma-separated. `-e` may be omitted for bootstrap-only startup.
+- `--bootstrap-interval`: `8h`, `12h`, `24h`, `30m`, or bare hours; clamped to 1 minute..7 days, with ±10% jitter.
+- `--bootstrap-cache`: cache path (default `<state dir>/endpoints-cache.json`, mode 0600, atomic write).
+- Static `-e` endpoints are always kept as fallback; manifest endpoints are dynamic entries in the same round-robin pool. Refreshing the manifest does not force-close active WS/terminal sessions.
+- Failed fetches keep the last good dynamic list + static endpoints and retry with 1m→2m→…→1h backoff; `ETag`/`If-None-Match` 304 is supported.
+- Manifest version rollback is rejected; an expired `expires_at` logs a warning and keeps the last-known config (availability-first).
+
+Manifest example (`endpoints` accepts strings or `{"url":"..."}` objects):
+
+```json
+{
+  "version": 1,
+  "issued_at": "2027-01-01T00:00:00Z",
+  "expires_at": "2027-01-02T00:00:00Z",
+  "endpoints": [
+    "https://panel.example.com",
+    "https://relay1.example.com",
+    {"url": "http://203.0.113.10:80"}
+  ]
+}
+```
+
+Host the manifest behind CF as a static object or on a dedicated domain; send `ETag` and short/no-cache headers, and keep `/api/clients*` out of CF Challenge/cache rules.
+
 Using environment variables:
 
 ```bash
