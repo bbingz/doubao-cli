@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"math"
+	"math/rand"
 	"net/http"
 	"net/url"
 	"strings"
@@ -34,9 +35,15 @@ var (
 )
 
 const (
-	v2SeenEventTTL   = 10 * time.Minute
-	v2SeenEventLimit = 4096
+	v2SeenEventTTL    = 10 * time.Minute
+	v2SeenEventLimit  = 4096
+	v2PullMinInterval = time.Second
 )
+
+// wsPongWait is the read deadline for the v2 WebSocket. The client pings every
+// 30s; a pong (or any inbound frame) extends the deadline, so a silently
+// dropped NAT/firewall mapping is detected within wsPongWait.
+var wsPongWait = 75 * time.Second
 
 // minPositiveInterval 将定时器间隔钳制为至少 1（单位由调用方决定：秒或分钟），
 // 避免配置为 0 或负数时 time.NewTicker / time.NewTimer 对非正 Duration panic。
@@ -45,6 +52,26 @@ func minPositiveInterval(v int) int {
 		return 1
 	}
 	return v
+}
+
+// reconnectDelay returns exponential backoff with +/-25% jitter for WebSocket
+// reconnect attempts, capped at 5 minutes, so a fleet of agents does not
+// reconnect in lockstep after a panel or network outage.
+func reconnectDelay(baseSeconds, attempt int) time.Duration {
+	base := time.Duration(baseSeconds) * time.Second
+	if base <= 0 {
+		base = time.Second
+	}
+	const maxDelay = 5 * time.Minute
+	delay := base
+	for i := 0; i < attempt && delay < maxDelay; i++ {
+		delay *= 2
+		if delay > maxDelay {
+			delay = maxDelay
+		}
+	}
+	factor := 0.75 + rand.Float64()*0.5
+	return time.Duration(float64(delay) * factor)
 }
 
 func EstablishWebSocketConnection(onRestartRequired func()) {
@@ -68,6 +95,8 @@ func EstablishWebSocketConnection(onRestartRequired func()) {
 	defer heartbeatTicker.Stop()
 
 	var readDone <-chan struct{}
+	currentBase := ""
+	reconnectAttempts := 0
 
 	for {
 		select {
@@ -99,30 +128,37 @@ func EstablishWebSocketConnection(onRestartRequired func()) {
 					conn, err = connectWebSocket(websocketEndpoint)
 					if err == nil {
 						pool.MarkSuccess(base, time.Since(started))
+						currentBase = base
+						reconnectAttempts = 0
 						log.Printf("WebSocket connected using v2 protocol via %s", base)
 						done := make(chan struct{})
 						readDone = done
 						go handleWebSocketMessages(conn, done, onRestartRequired)
 						break
 					}
-					if hs, ok := err.(*httpStatusError); !ok || hs.StatusCode >= 500 {
-						pool.MarkFailure(base, err)
-					}
+					// Any HTTP status (including 4xx from a WAF challenge or a
+					// misrouted endpoint) means this endpoint is not usable for
+					// this node; fail over instead of pinning to it.
+					pool.MarkFailure(base, err)
 					log.Printf("Failed to connect to WebSocket via %s: %s", base, endpointpool.SanitizeError(err))
 					retry++
 					if retry <= flags.MaxRetries && attemptedInRound < pool.Len() {
 						continue
 					}
-					time.Sleep(time.Duration(flags.ReconnectInterval) * time.Second)
+					time.Sleep(reconnectDelay(flags.ReconnectInterval, reconnectAttempts))
+					reconnectAttempts++
 				}
 
 				if retry > flags.MaxRetries {
 					log.Println("Max retries reached.")
-					conn, err = runPostFallback("", interval, onRestartRequired)
+					var recoveredBase string
+					conn, recoveredBase, err = runPostFallback("", interval, onRestartRequired)
 					if err != nil {
 						log.Println("POST fallback stopped:", endpointpool.SanitizeError(err))
 						return
 					}
+					currentBase = recoveredBase
+					reconnectAttempts = 0
 					log.Println("WebSocket recovered from POST fallback")
 					done := make(chan struct{})
 					readDone = done
@@ -137,20 +173,33 @@ func EstablishWebSocketConnection(onRestartRequired func()) {
 			data := v2.BuildReportPayload(monitoring.GenerateReport())
 			err = conn.WriteMessage(websocket.TextMessage, data)
 			if err != nil {
-				log.Println("Failed to send WebSocket message:", err)
+				log.Println("Failed to send WebSocket message:", endpointpool.SanitizeError(err))
 				conn.Close()
 				conn = nil // Mark connection as dead
 				readDone = nil
+				currentBase = ""
 				continue
 			}
 		case <-heartbeatTicker.C:
 			if conn != nil {
+				pool := endpointpool.Default()
+				if currentBase != "" && !pool.Contains(currentBase) {
+					// The endpoint was removed from the pool (e.g. a bootstrap
+					// manifest refresh dropped it); stop using the old socket.
+					log.Printf("WebSocket endpoint %s is no longer in the pool; reconnecting", currentBase)
+					conn.Close()
+					conn = nil
+					readDone = nil
+					currentBase = ""
+					continue
+				}
 				err := conn.WriteMessage(websocket.PingMessage, nil)
 				if err != nil {
-					log.Println("Failed to send heartbeat:", err)
+					log.Println("Failed to send heartbeat:", endpointpool.SanitizeError(err))
 					conn.Close()
 					conn = nil // Mark connection as dead
 					readDone = nil
+					currentBase = ""
 				}
 			}
 		case <-readDone:
@@ -160,6 +209,7 @@ func EstablishWebSocketConnection(onRestartRequired func()) {
 				conn = nil
 			}
 			readDone = nil
+			currentBase = ""
 		}
 	}
 }
@@ -183,7 +233,7 @@ func buildWebSocketEndpoint() string {
 	return buildWebSocketEndpointFor(base)
 }
 
-func runPostFallback(websocketEndpoint string, interval float64, onRestartRequired func()) (*ws.SafeConn, error) {
+func runPostFallback(websocketEndpoint string, interval float64, onRestartRequired func()) (*ws.SafeConn, string, error) {
 	log.Println("Entering v2 POST fallback mode")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -191,8 +241,9 @@ func runPostFallback(websocketEndpoint string, interval float64, onRestartRequir
 
 	reportTicker := time.NewTicker(time.Duration(interval * float64(time.Second)))
 	defer reportTicker.Stop()
-	reconnectTicker := time.NewTicker(time.Duration(minPositiveInterval(flags.ReconnectInterval)) * time.Second)
-	defer reconnectTicker.Stop()
+	reconnectFailures := 0
+	reconnectTimer := time.NewTimer(reconnectDelay(minPositiveInterval(flags.ReconnectInterval), reconnectFailures))
+	defer reconnectTimer.Stop()
 
 	for {
 		select {
@@ -206,11 +257,13 @@ func runPostFallback(websocketEndpoint string, interval float64, onRestartRequir
 			}
 			clearV2AckEventIDs(ackIDs)
 			processV2ResponseEvents(resp, onRestartRequired)
-		case <-reconnectTicker.C:
+		case <-reconnectTimer.C:
 			pool := endpointpool.Default()
 			base, ok := pool.Pick()
 			if !ok {
 				log.Println("POST fallback WebSocket recovery failed: no endpoints configured")
+				reconnectFailures++
+				reconnectTimer.Reset(reconnectDelay(minPositiveInterval(flags.ReconnectInterval), reconnectFailures))
 				continue
 			}
 			target := websocketEndpoint
@@ -221,17 +274,18 @@ func runPostFallback(websocketEndpoint string, interval float64, onRestartRequir
 			conn, err := connectWebSocket(target)
 			if err == nil {
 				pool.MarkSuccess(base, time.Since(started))
-				return conn, nil
+				return conn, base, nil
 			}
-			if hs, ok := err.(*httpStatusError); !ok || hs.StatusCode >= 500 {
-				pool.MarkFailure(base, err)
-			}
+			pool.MarkFailure(base, err)
 			log.Printf("POST fallback WebSocket recovery failed via %s: %s", base, endpointpool.SanitizeError(err))
+			reconnectFailures++
+			reconnectTimer.Reset(reconnectDelay(minPositiveInterval(flags.ReconnectInterval), reconnectFailures))
 		}
 	}
 }
 
 func runV2PullLoop(ctx context.Context, onRestartRequired func()) {
+	failures := 0
 	for {
 		select {
 		case <-ctx.Done():
@@ -250,7 +304,8 @@ func runV2PullLoop(ctx context.Context, onRestartRequired func()) {
 				return
 			}
 			log.Println("Failed to POST v2 pull:", endpointpool.SanitizeError(err))
-			timer := time.NewTimer(time.Duration(minPositiveInterval(flags.ReconnectInterval)) * time.Second)
+			timer := time.NewTimer(reconnectDelay(minPositiveInterval(flags.ReconnectInterval), failures))
+			failures++
 			select {
 			case <-ctx.Done():
 				timer.Stop()
@@ -259,8 +314,18 @@ func runV2PullLoop(ctx context.Context, onRestartRequired func()) {
 			}
 			continue
 		}
+		failures = 0
 		clearV2AckEventIDs(ackIDs)
 		processV2ResponseEvents(resp, onRestartRequired)
+		// A successful pull can return immediately (queued events, or a panel
+		// that does not long-poll). Pace the loop so it cannot hammer the API.
+		timer := time.NewTimer(v2PullMinInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
 	}
 }
 
@@ -316,12 +381,12 @@ func postV2RequestContext(ctx context.Context, payload []byte) (*v2.Response, er
 		}
 		if resp.StatusCode != http.StatusOK {
 			err := &httpStatusError{StatusCode: resp.StatusCode, Status: resp.Status, Body: string(bytesBody)}
-			if resp.StatusCode >= 500 {
-				pool.MarkFailure(base, err)
-				lastErr = err
-				continue
-			}
-			return nil, err
+			// Treat every non-200 status (4xx WAF/auth/misroute as well as 5xx)
+			// as an endpoint failure so we fail over instead of pinning to a
+			// falsely healthy endpoint.
+			pool.MarkFailure(base, err)
+			lastErr = err
+			continue
 		}
 		rpcResp, parseErr := parseV2Response(bytesBody)
 		if parseErr != nil {
@@ -430,7 +495,12 @@ func connectWebSocket(websocketEndpoint string) (*ws.SafeConn, error) {
 		return nil, err
 	}
 
-	return ws.NewSafeConn(conn), nil
+	safeConn := ws.NewSafeConn(conn)
+	_ = safeConn.SetReadDeadline(time.Now().Add(wsPongWait))
+	safeConn.SetPongHandler(func(string) error {
+		return safeConn.SetReadDeadline(time.Now().Add(wsPongWait))
+	})
+	return safeConn, nil
 }
 
 func handleWebSocketMessages(conn *ws.SafeConn, done chan<- struct{}, onRestartRequired func()) {

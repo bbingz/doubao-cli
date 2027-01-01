@@ -209,6 +209,7 @@ func (p *Pool) probe(ctx context.Context, base string) error {
 	//   - direct HTTPS panel -> 200
 	//   - HTTP:80 relay (only /api/clients* proxied) -> 301 to HTTPS, still reachable
 	//   - Cloudflare-proxied origin down -> CF returns 5xx, mark unhealthy
+	//   - 4xx (WAF challenge, auth failure, missing route) is not usable either
 	probeCtx, cancel := context.WithTimeout(ctx, p.probeTimeout)
 	defer cancel()
 	baseClient := dnsresolver.GetHTTPClientWithPreference(p.probeTimeout, pkg_flags.GlobalConfig.PreferIPVersion)
@@ -229,13 +230,29 @@ func (p *Pool) probe(ctx context.Context, base string) error {
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
-	if resp.StatusCode >= 500 {
+	if resp.StatusCode >= 400 {
 		return fmt.Errorf("HTTP %s", resp.Status)
 	}
 	return nil
 }
 
 // Endpoints returns the configured base URLs in input order.
+// Contains reports whether base (normalized) is currently in the pool.
+func (p *Pool) Contains(base string) bool {
+	normalized, err := Normalize(base)
+	if err != nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, item := range p.items {
+		if item.base == normalized {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *Pool) Endpoints() []string {
 	p.mu.Lock()
 	defer p.mu.Unlock()

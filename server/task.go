@@ -374,12 +374,11 @@ func postV2RPC(payload interface{}) error {
 		}
 		if resp.StatusCode != http.StatusOK {
 			err := &httpStatusError{StatusCode: resp.StatusCode, Status: resp.Status, Body: string(respBody)}
-			if resp.StatusCode >= 500 {
-				pool.MarkFailure(base, err)
-				lastErr = err
-				continue
-			}
-			return err
+			// Any non-200 status (4xx WAF/auth/misroute as well as 5xx) marks
+			// this endpoint unhealthy and fails over to the next one.
+			pool.MarkFailure(base, err)
+			lastErr = err
+			continue
 		}
 		if len(bytes.TrimSpace(respBody)) > 0 {
 			if _, err := parseV2Response(respBody); err != nil {

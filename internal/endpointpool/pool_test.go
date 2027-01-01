@@ -107,6 +107,40 @@ func TestProbeReachability(t *testing.T) {
 	if err := p.probe(context.Background(), redirect.URL); err != nil {
 		t.Fatalf("probe redirecting HTTP relay should be healthy: %v", err)
 	}
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound} {
+		rejected := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "not usable", status)
+		}))
+		if err := p.probe(context.Background(), rejected.URL); err == nil {
+			rejected.Close()
+			t.Fatalf("probe %d server succeeded, want unhealthy", status)
+		}
+		rejected.Close()
+	}
+}
+
+func TestContainsReflectsDynamicUpdates(t *testing.T) {
+	p, err := New("https://a.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.Contains("https://a.example") || p.Contains("https://b.example") {
+		t.Fatal("Contains mismatch for initial static endpoint")
+	}
+	p.SetDynamic([]string{"https://b.example"})
+	if !p.Contains("https://a.example") {
+		t.Fatal("static endpoint was dropped from pool")
+	}
+	if !p.Contains("https://b.example") {
+		t.Fatal("dynamic endpoint missing after SetDynamic")
+	}
+	p.SetDynamic(nil)
+	if p.Contains("https://b.example") {
+		t.Fatal("removed dynamic endpoint still reported as present")
+	}
+	if !p.Contains("https://a.example") {
+		t.Fatal("static endpoint lost after clearing dynamic set")
+	}
 }
 
 func TestSanitizeErrorRedactsCredentials(t *testing.T) {

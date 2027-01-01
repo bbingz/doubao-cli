@@ -56,18 +56,25 @@ type uploadStreamSpec struct {
 }
 
 func buildFileTransferURL(args map[string]interface{}) (string, error) {
+	transferURL, _, err := buildFileTransferURLExcluding(args, nil)
+	return transferURL, err
+}
+
+// buildFileTransferURLExcluding builds the transfer URL for the next endpoint
+// not yet in tried, returning both the URL and the chosen base endpoint.
+func buildFileTransferURLExcluding(args map[string]interface{}, tried map[string]bool) (string, string, error) {
 	id := strings.TrimSpace(argString(args, "transfer_id"))
 	token := strings.TrimSpace(argString(args, "transfer_token"))
 	if id == "" || token == "" {
-		return "", errors.New("transfer_id and transfer_token are required")
+		return "", "", errors.New("transfer_id and transfer_token are required")
 	}
-	baseURL, ok := endpointpool.Default().Pick()
+	baseURL, ok := endpointpool.Default().PickExcluding(tried)
 	if !ok {
-		return "", errors.New("no agent endpoints configured")
+		return "", "", errors.New("no agent endpoints available")
 	}
 	base, err := url.Parse(baseURL)
 	if err != nil || base.Scheme == "" || base.Host == "" {
-		return "", errors.New("invalid agent endpoint")
+		return "", "", errors.New("invalid agent endpoint")
 	}
 	base.Path = strings.TrimRight(base.Path, "/") + "/api/clients/transfer/" + url.PathEscape(id)
 	base.RawPath = ""
@@ -75,7 +82,7 @@ func buildFileTransferURL(args map[string]interface{}) (string, error) {
 	query.Set("token", pkg_flags.GlobalConfig.Token)
 	query.Set("transfer_token", token)
 	base.RawQuery = query.Encode()
-	return base.String(), nil
+	return base.String(), baseURL, nil
 }
 
 func fileStreamHTTPClient() *http.Client {
@@ -88,10 +95,6 @@ func sendDownloadStream(args map[string]interface{}) (json.RawMessage, error) {
 	length := argInt64(args, "length")
 	if offset < 0 || length <= 0 || length > maxTransferChunkSize {
 		return nil, fmt.Errorf("download_stream: invalid range offset=%d length=%d", offset, length)
-	}
-	transferURL, err := buildFileTransferURL(args)
-	if err != nil {
-		return nil, fmt.Errorf("download_stream: build transfer URL: %w", err)
 	}
 	info, err := os.Stat(path)
 	if err != nil {
@@ -123,46 +126,75 @@ func sendDownloadStream(args map[string]interface{}) (json.RawMessage, error) {
 		return nil, fmt.Errorf("download_stream: acquire stream slot: %w", err)
 	}
 	defer releaseFileStreamSlot()
-	request, err := http.NewRequestWithContext(streamContext, http.MethodPost, transferURL, io.NewSectionReader(file, offset, length))
-	if err != nil {
-		return nil, fmt.Errorf("download_stream: create HTTP request: %w", err)
-	}
-	request.ContentLength = length
-	request.Header.Set("Content-Type", "application/octet-stream")
-	request.Header.Set("Accept", "application/json")
-	request.Header.Set("Accept-Encoding", "identity")
-	request.Header.Set("X-Komari-Transfer-ID", strings.TrimSpace(argString(args, "transfer_id")))
-	request.Header.Set("X-Komari-Transfer-Token", strings.TrimSpace(argString(args, "transfer_token")))
-	request.Header.Set("X-Komari-Transfer-Offset", fmt.Sprintf("%d", offset))
-	request.Header.Set("X-Komari-Transfer-Length", fmt.Sprintf("%d", length))
-	if fileSize := argInt64(args, "file_size"); fileSize > 0 {
-		request.Header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", offset, offset+length-1, fileSize))
-	}
 
-	response, err := fileStreamHTTPClient().Do(request)
-	if err != nil {
-		return nil, fmt.Errorf("download_stream: HTTP request: %w", err)
-	}
-	defer response.Body.Close()
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		message, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
-		if len(message) == 0 {
-			return nil, fmt.Errorf("download_stream: file transfer endpoint returned %s", response.Status)
+	pool := endpointpool.Default()
+	tried := make(map[string]bool)
+	var lastErr error
+	for {
+		transferURL, base, err := buildFileTransferURLExcluding(args, tried)
+		if err != nil {
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, fmt.Errorf("download_stream: build transfer URL: %w", err)
 		}
-		return nil, fmt.Errorf("download_stream: file transfer endpoint returned %s: %s", response.Status, strings.TrimSpace(string(message)))
+		tried[base] = true
+		request, err := http.NewRequestWithContext(streamContext, http.MethodPost, transferURL, io.NewSectionReader(file, offset, length))
+		if err != nil {
+			lastErr = fmt.Errorf("download_stream: create HTTP request: %w", err)
+			continue
+		}
+		request.ContentLength = length
+		request.Header.Set("Content-Type", "application/octet-stream")
+		request.Header.Set("Accept", "application/json")
+		request.Header.Set("Accept-Encoding", "identity")
+		request.Header.Set("X-Komari-Transfer-ID", strings.TrimSpace(argString(args, "transfer_id")))
+		request.Header.Set("X-Komari-Transfer-Token", strings.TrimSpace(argString(args, "transfer_token")))
+		request.Header.Set("X-Komari-Transfer-Offset", fmt.Sprintf("%d", offset))
+		request.Header.Set("X-Komari-Transfer-Length", fmt.Sprintf("%d", length))
+		if fileSize := argInt64(args, "file_size"); fileSize > 0 {
+			request.Header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", offset, offset+length-1, fileSize))
+		}
+
+		started := time.Now()
+		response, err := fileStreamHTTPClient().Do(request)
+		if err != nil {
+			if streamContext.Err() != nil {
+				return nil, fmt.Errorf("download_stream: HTTP request: %w", streamContext.Err())
+			}
+			pool.MarkFailure(base, err)
+			lastErr = fmt.Errorf("download_stream: HTTP request via %s: %s", base, endpointpool.SanitizeError(err))
+			continue
+		}
+		if response.StatusCode < 200 || response.StatusCode >= 300 {
+			message, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+			_ = response.Body.Close()
+			if response.StatusCode >= 500 {
+				pool.MarkFailure(base, fmt.Errorf("HTTP %s", response.Status))
+			}
+			if len(message) == 0 {
+				lastErr = fmt.Errorf("download_stream: file transfer endpoint returned %s", response.Status)
+			} else {
+				lastErr = fmt.Errorf("download_stream: file transfer endpoint returned %s: %s", response.Status, strings.TrimSpace(string(message)))
+			}
+			continue
+		}
+		_, copyErr := io.Copy(io.Discard, response.Body)
+		_ = response.Body.Close()
+		if copyErr != nil {
+			pool.MarkFailure(base, copyErr)
+			lastErr = fmt.Errorf("download_stream: read response via %s: %s", base, endpointpool.SanitizeError(copyErr))
+			continue
+		}
+		pool.MarkSuccess(base, time.Since(started))
+		return json.Marshal(map[string]any{"sent": length})
 	}
-	_, _ = io.Copy(io.Discard, response.Body)
-	return json.Marshal(map[string]any{"sent": length})
 }
 
 func receiveUploadStream(args map[string]interface{}) (json.RawMessage, error) {
 	spec, err := parseUploadStreamSpec(args)
 	if err != nil {
 		return nil, fmt.Errorf("upload_stream: invalid metadata: %w", err)
-	}
-	transferURL, err := buildFileTransferURL(args)
-	if err != nil {
-		return nil, fmt.Errorf("upload_stream: build transfer URL: %w", err)
 	}
 	streamContext, cancel := context.WithCancel(context.Background())
 	streamKey := strings.TrimSpace(argString(args, "transfer_id"))
@@ -177,37 +209,70 @@ func receiveUploadStream(args map[string]interface{}) (json.RawMessage, error) {
 		return nil, fmt.Errorf("upload_stream: acquire stream slot: %w", err)
 	}
 	defer releaseFileStreamSlot()
-	request, err := http.NewRequestWithContext(streamContext, http.MethodPost, transferURL, nil)
-	if err != nil {
-		return nil, fmt.Errorf("upload_stream: HTTP request: %w", err)
-	}
-	request.ContentLength = 0
-	request.Header.Set("Accept", "application/octet-stream")
-	request.Header.Set("Accept-Encoding", "identity")
-	request.Header.Set("X-Komari-Transfer-ID", strings.TrimSpace(argString(args, "transfer_id")))
-	request.Header.Set("X-Komari-Transfer-Token", strings.TrimSpace(argString(args, "transfer_token")))
-	request.Header.Set("X-Komari-Transfer-Offset", fmt.Sprintf("%d", spec.Offset))
-	request.Header.Set("X-Komari-Transfer-Length", fmt.Sprintf("%d", spec.Expected))
-	response, err := fileStreamHTTPClient().Do(request)
-	if err != nil {
-		return nil, fmt.Errorf("upload_stream: HTTP request: %w", err)
-	}
-	defer response.Body.Close()
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		message, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
-		if len(message) == 0 {
-			return nil, fmt.Errorf("upload_stream: file transfer endpoint returned %s", response.Status)
+
+	pool := endpointpool.Default()
+	tried := make(map[string]bool)
+	var lastErr error
+	for {
+		transferURL, base, err := buildFileTransferURLExcluding(args, tried)
+		if err != nil {
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, fmt.Errorf("upload_stream: build transfer URL: %w", err)
 		}
-		return nil, fmt.Errorf("upload_stream: file transfer endpoint returned %s: %s", response.Status, strings.TrimSpace(string(message)))
+		tried[base] = true
+		request, err := http.NewRequestWithContext(streamContext, http.MethodPost, transferURL, nil)
+		if err != nil {
+			lastErr = fmt.Errorf("upload_stream: HTTP request: %w", err)
+			continue
+		}
+		request.ContentLength = 0
+		request.Header.Set("Accept", "application/octet-stream")
+		request.Header.Set("Accept-Encoding", "identity")
+		request.Header.Set("X-Komari-Transfer-ID", strings.TrimSpace(argString(args, "transfer_id")))
+		request.Header.Set("X-Komari-Transfer-Token", strings.TrimSpace(argString(args, "transfer_token")))
+		request.Header.Set("X-Komari-Transfer-Offset", fmt.Sprintf("%d", spec.Offset))
+		request.Header.Set("X-Komari-Transfer-Length", fmt.Sprintf("%d", spec.Expected))
+
+		started := time.Now()
+		response, err := fileStreamHTTPClient().Do(request)
+		if err != nil {
+			if streamContext.Err() != nil {
+				return nil, fmt.Errorf("upload_stream: HTTP request: %w", streamContext.Err())
+			}
+			pool.MarkFailure(base, err)
+			lastErr = fmt.Errorf("upload_stream: HTTP request via %s: %s", base, endpointpool.SanitizeError(err))
+			continue
+		}
+		if response.StatusCode < 200 || response.StatusCode >= 300 {
+			message, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+			_ = response.Body.Close()
+			if response.StatusCode >= 500 {
+				pool.MarkFailure(base, fmt.Errorf("HTTP %s", response.Status))
+			}
+			if len(message) == 0 {
+				lastErr = fmt.Errorf("upload_stream: file transfer endpoint returned %s", response.Status)
+			} else {
+				lastErr = fmt.Errorf("upload_stream: file transfer endpoint returned %s: %s", response.Status, strings.TrimSpace(string(message)))
+			}
+			continue
+		}
+		if response.ContentLength >= 0 && response.ContentLength != spec.Expected {
+			_ = response.Body.Close()
+			pool.MarkFailure(base, fmt.Errorf("response content length %d, want %d", response.ContentLength, spec.Expected))
+			lastErr = fmt.Errorf("upload_stream: response content length %d, want %d", response.ContentLength, spec.Expected)
+			continue
+		}
+		result, writeErr := writeUploadStreamChunk(spec, response.Body)
+		_ = response.Body.Close()
+		if writeErr != nil {
+			lastErr = fmt.Errorf("upload_stream: write chunk offset=%d length=%d: %w", spec.Offset, spec.Expected, writeErr)
+			continue
+		}
+		pool.MarkSuccess(base, time.Since(started))
+		return result, nil
 	}
-	if response.ContentLength >= 0 && response.ContentLength != spec.Expected {
-		return nil, fmt.Errorf("upload_stream: response content length %d, want %d", response.ContentLength, spec.Expected)
-	}
-	result, err := writeUploadStreamChunk(spec, response.Body)
-	if err != nil {
-		return nil, fmt.Errorf("upload_stream: write chunk offset=%d length=%d: %w", spec.Offset, spec.Expected, err)
-	}
-	return result, nil
 }
 
 func acquireFileStreamSlot(ctx context.Context) error {

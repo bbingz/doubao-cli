@@ -22,7 +22,7 @@ Multiple endpoints (domains and IPs can be mixed; comma-separated or repeated `-
 ./doubao-cli -e https://panel.example.com,https://1.2.3.4,http://5.6.7.8:80 --token "your-token"
 ```
 
-HTTP requests round-robin across healthy endpoints; WebSocket reconnects rotate endpoints; connect failures/5xx immediately mark an endpoint unhealthy and fail over to the next. A background HTTP `/api/version` probe runs every 15s (redirects not followed; 5xx marks unhealthy) and restores recovered endpoints automatically. A bare host/IP without a scheme defaults to `https://`.
+HTTP requests round-robin across healthy endpoints; WebSocket reconnects rotate endpoints; connect failures, 4xx (WAF/auth/misroute) and 5xx immediately mark an endpoint unhealthy and fail over to the next. A background HTTP `/api/version` probe runs every 15s (redirects not followed; 4xx/5xx marks unhealthy, 3xx counts as reachable) and restores recovered endpoints automatically. The WebSocket pings every 30s with a 75s read deadline refreshed by pongs so half-open connections are detected and reconnected; reconnects use exponential backoff with +/-25% jitter (capped at 5 minutes); the POST fallback pull loop waits at least 1s after a successful pull so it cannot busy-spin. A bare host/IP without a scheme defaults to `https://`.
 
 ### Periodic endpoint manifest (bootstrap / OTA-lite)
 

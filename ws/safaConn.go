@@ -7,6 +7,8 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+const defaultWriteWait = 10 * time.Second
+
 type SafeConn struct {
 	conn *websocket.Conn
 	mu   sync.Mutex
@@ -22,12 +24,14 @@ func NewSafeConn(conn *websocket.Conn) *SafeConn {
 func (sc *SafeConn) WriteMessage(messageType int, data []byte) error {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
+	_ = sc.conn.SetWriteDeadline(time.Now().Add(defaultWriteWait))
 	return sc.conn.WriteMessage(messageType, data)
 }
 
 func (sc *SafeConn) WriteJSON(v interface{}) error {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
+	_ = sc.conn.SetWriteDeadline(time.Now().Add(defaultWriteWait))
 	return sc.conn.WriteJSON(v)
 }
 
@@ -50,6 +54,9 @@ func (sc *SafeConn) SetReadDeadline(t time.Time) error {
 	// sc.mu.Lock()
 	// defer sc.mu.Unlock()
 	return sc.conn.SetReadDeadline(t)
+}
+func (sc *SafeConn) SetPongHandler(h func(string) error) {
+	sc.conn.SetPongHandler(h)
 }
 func (sc *SafeConn) GetConn() *websocket.Conn {
 	sc.mu.Lock()

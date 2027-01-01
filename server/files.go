@@ -842,12 +842,8 @@ func postFileResult(result v2.FileResult) {
 			pool.MarkSuccess(base, time.Since(started))
 			return
 		}
-		// A 4xx response is a definitive protocol/application rejection; retrying
-		// it only delays the caller and cannot restore the pending request.
-		if response != nil && response.StatusCode >= 400 && response.StatusCode < 500 {
-			log.Printf("file result endpoint %s returned %s", base, response.Status)
-			return
-		}
+		// Every failure, including 4xx from a WAF challenge or a misrouted
+		// endpoint, marks this endpoint unhealthy and retries the next one.
 		if err != nil {
 			pool.MarkFailure(base, err)
 			lastErr = errors.New(endpointpool.SanitizeError(err))

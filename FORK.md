@@ -116,13 +116,14 @@ doubao-cli -e https://panel.example.com,https://1.2.3.4
 
 * `internal/endpointpool` parses/deduplicates endpoints, round-robins HTTP RPC
   calls over healthy entries, and rotates WebSocket/terminal reconnect attempts.
-* A failed request or HTTP 5xx marks that endpoint unhealthy immediately and
+* A failed request or HTTP 4xx/5xx marks that endpoint unhealthy immediately and
   the same request is retried on the next endpoint; all endpoints unhealthy
   falls back to trying them all.
 * A background HTTP `/api/version` probe (5s timeout, every 15s, redirects not
-  followed) checks reachability and restores endpoints automatically; HTTP 5xx
-  (including Cloudflare 520-526 when the origin is down) marks unhealthy, while
-  the port-80 `/api/clients*` relay's 301 redirect counts as reachable. Domains still benefit from `dnsresolver`'s per-family Happy
+  followed) checks reachability and restores endpoints automatically; HTTP 4xx
+  (WAF challenge, auth failure, missing route) and 5xx (including Cloudflare
+  520-526 when the origin is down) mark unhealthy, while the port-80
+  `/api/clients*` relay's 301 redirect counts as reachable. Domains still benefit from `dnsresolver`'s per-family Happy
   Eyeballs across their A/AAAA records.
 * The installer config parsers merge repeated `-e/--endpoint` values into the
   comma-separated `endpoint` field in `config.json`.
