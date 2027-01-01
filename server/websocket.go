@@ -40,6 +40,11 @@ const (
 	v2PullMinInterval = time.Second
 )
 
+// generateReport is a seam so tests can skip real system-metric collection
+// (which can take hundreds of ms to seconds on some platforms); production
+// keeps using monitoring.GenerateReport.
+var generateReport = monitoring.GenerateReport
+
 // wsPongWait is the read deadline for the v2 WebSocket. The client pings every
 // 30s; a pong (or any inbound frame) extends the deadline, so a silently
 // dropped NAT/firewall mapping is detected within wsPongWait.
@@ -75,6 +80,12 @@ func reconnectDelay(baseSeconds, attempt int) time.Duration {
 }
 
 func EstablishWebSocketConnection(onRestartRequired func()) {
+	runWebSocketLoop(nil, onRestartRequired)
+}
+
+// runWebSocketLoop is the body of EstablishWebSocketConnection. A non-nil
+// stop channel makes the loop return, which tests use to tear it down.
+func runWebSocketLoop(stop <-chan struct{}, onRestartRequired func()) {
 	var conn *ws.SafeConn
 	defer func() {
 		if conn != nil {
@@ -100,10 +111,16 @@ func EstablishWebSocketConnection(onRestartRequired func()) {
 
 	for {
 		select {
+		case <-stop:
+			return
 		case <-dataTicker.C:
 			if conn == nil {
 				log.Println("Attempting to connect to WebSocket...")
-				conn, base, exhausted := dialWebSocketFromPool(endpointpool.Default(), flags.MaxRetries, flags.ReconnectInterval, &reconnectAttempts)
+				var base string
+				var exhausted bool
+				// Assign to the outer conn: declaring a new conn here with :=
+				// would shadow it, leaving the report/heartbeat path with nil.
+				conn, base, exhausted = dialWebSocketFromPool(endpointpool.Default(), flags.MaxRetries, flags.ReconnectInterval, &reconnectAttempts)
 				if conn != nil {
 					currentBase = base
 					reconnectAttempts = 0
@@ -132,7 +149,7 @@ func EstablishWebSocketConnection(onRestartRequired func()) {
 			}
 			nextReportAt = time.Now().Add(reportInterval)
 
-			data := v2.BuildReportPayload(monitoring.GenerateReport())
+			data := v2.BuildReportPayload(generateReport())
 			err = conn.WriteMessage(websocket.TextMessage, data)
 			if err != nil {
 				log.Println("Failed to send WebSocket message:", endpointpool.SanitizeError(err))
@@ -261,7 +278,7 @@ func runPostFallback(websocketEndpoint string, interval float64, onRestartRequir
 		case <-reportTicker.C:
 			reportID := fmt.Sprintf("report-%d", time.Now().UnixNano())
 			ackIDs := snapshotV2AckEventIDs()
-			resp, err := postV2Request(v2.BuildReportRequest(reportID, monitoring.GenerateReport(), ackIDs))
+			resp, err := postV2Request(v2.BuildReportRequest(reportID, generateReport(), ackIDs))
 			if err != nil {
 				log.Println("Failed to POST v2 report:", endpointpool.SanitizeError(err))
 				continue

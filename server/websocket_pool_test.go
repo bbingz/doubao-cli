@@ -193,3 +193,63 @@ func TestDialWebSocketFromPoolExhaustsWhenAllEndpointsDown(t *testing.T) {
 		}
 	}
 }
+
+// TestRunWebSocketLoopSendsReportsAfterConnect guards the reconnect path: the
+// connection returned by dialWebSocketFromPool must land in the outer conn
+// variable, otherwise the loop reconnects every tick and never reports.
+func TestRunWebSocketLoopSendsReportsAfterConnect(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	var got atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			mt, _, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			if mt == websocket.TextMessage {
+				got.Add(1)
+			}
+		}
+	}))
+	defer srv.Close()
+
+	oldEndpoint, oldToken := flags.Endpoint, flags.Token
+	oldInterval, oldMaxRetries, oldReconnect := flags.Interval, flags.MaxRetries, flags.ReconnectInterval
+	flags.Endpoint, flags.Token = srv.URL, "test-token"
+	flags.Interval, flags.MaxRetries, flags.ReconnectInterval = 1, 1, 1
+	oldGenerateReport := generateReport
+	generateReport = func() []byte { return []byte(`{}`) }
+	defer func() {
+		flags.Endpoint, flags.Token = oldEndpoint, oldToken
+		flags.Interval, flags.MaxRetries, flags.ReconnectInterval = oldInterval, oldMaxRetries, oldReconnect
+		generateReport = oldGenerateReport
+	}()
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runWebSocketLoop(stop, nil)
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for got.Load() == 0 {
+		if time.Now().After(deadline) {
+			close(stop)
+			<-done
+			t.Fatal("no report was sent after the WebSocket connected (conn likely shadowed)")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(stop)
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("runWebSocketLoop did not stop after stop was closed")
+	}
+}
