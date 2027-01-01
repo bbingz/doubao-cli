@@ -17,6 +17,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/komari-monitor/komari-agent/dnsresolver"
+	"github.com/komari-monitor/komari-agent/internal/endpointpool"
 	"github.com/komari-monitor/komari-agent/monitoring"
 	v2 "github.com/komari-monitor/komari-agent/protocol/v2"
 	"github.com/komari-monitor/komari-agent/terminal"
@@ -73,29 +74,51 @@ func EstablishWebSocketConnection(onRestartRequired func()) {
 		case <-dataTicker.C:
 			if conn == nil {
 				log.Println("Attempting to connect to WebSocket...")
+				pool := endpointpool.Default()
+				tried := make(map[string]bool)
+				attemptedInRound := 0
 				retry := 0
 				for retry <= flags.MaxRetries {
 					if retry > 0 {
 						log.Println("Retrying websocket connection, attempt:", retry)
 					}
-					websocketEndpoint := buildWebSocketEndpoint()
+					base, ok := pool.PickExcluding(tried)
+					if !ok {
+						tried = make(map[string]bool)
+						attemptedInRound = 0
+						base, ok = pool.Pick()
+					}
+					if !ok {
+						err = fmt.Errorf("no endpoints configured")
+						break
+					}
+					tried[base] = true
+					attemptedInRound++
+					websocketEndpoint := buildWebSocketEndpointFor(base)
+					started := time.Now()
 					conn, err = connectWebSocket(websocketEndpoint)
 					if err == nil {
-						log.Println("WebSocket connected using v2 protocol")
+						pool.MarkSuccess(base, time.Since(started))
+						log.Printf("WebSocket connected using v2 protocol via %s", base)
 						done := make(chan struct{})
 						readDone = done
 						go handleWebSocketMessages(conn, done, onRestartRequired)
 						break
-					} else {
-						log.Println("Failed to connect to WebSocket:", err)
 					}
+					if hs, ok := err.(*httpStatusError); !ok || hs.StatusCode >= 500 {
+						pool.MarkFailure(base, err)
+					}
+					log.Printf("Failed to connect to WebSocket via %s: %v", base, err)
 					retry++
+					if retry <= flags.MaxRetries && attemptedInRound < pool.Len() {
+						continue
+					}
 					time.Sleep(time.Duration(flags.ReconnectInterval) * time.Second)
 				}
 
 				if retry > flags.MaxRetries {
 					log.Println("Max retries reached.")
-					conn, err = runPostFallback(buildWebSocketEndpoint(), interval, onRestartRequired)
+					conn, err = runPostFallback("", interval, onRestartRequired)
 					if err != nil {
 						log.Println("POST fallback stopped:", err)
 						return
@@ -141,8 +164,8 @@ func EstablishWebSocketConnection(onRestartRequired func()) {
 	}
 }
 
-func buildWebSocketEndpoint() string {
-	websocketEndpoint := strings.TrimSuffix(flags.Endpoint, "/") + "/api/clients/v2/rpc?token=" + flags.Token
+func buildWebSocketEndpointFor(base string) string {
+	websocketEndpoint := strings.TrimSuffix(base, "/") + "/api/clients/v2/rpc?token=" + flags.Token
 	websocketEndpoint = "ws" + strings.TrimPrefix(websocketEndpoint, "http")
 	if convertedEndpoint, err := utils.ConvertIDNToASCII(websocketEndpoint); err == nil {
 		return convertedEndpoint
@@ -150,6 +173,14 @@ func buildWebSocketEndpoint() string {
 		log.Printf("Warning: Failed to convert WebSocket IDN to ASCII: %v", err)
 	}
 	return websocketEndpoint
+}
+
+func buildWebSocketEndpoint() string {
+	base, ok := endpointpool.Default().Pick()
+	if !ok || base == "" {
+		base = strings.TrimSuffix(flags.Endpoint, "/")
+	}
+	return buildWebSocketEndpointFor(base)
 }
 
 func runPostFallback(websocketEndpoint string, interval float64, onRestartRequired func()) (*ws.SafeConn, error) {
@@ -176,11 +207,26 @@ func runPostFallback(websocketEndpoint string, interval float64, onRestartRequir
 			clearV2AckEventIDs(ackIDs)
 			processV2ResponseEvents(resp, onRestartRequired)
 		case <-reconnectTicker.C:
-			conn, err := connectWebSocket(websocketEndpoint)
+			pool := endpointpool.Default()
+			base, ok := pool.Pick()
+			if !ok {
+				log.Println("POST fallback WebSocket recovery failed: no endpoints configured")
+				continue
+			}
+			target := websocketEndpoint
+			if target == "" {
+				target = buildWebSocketEndpointFor(base)
+			}
+			started := time.Now()
+			conn, err := connectWebSocket(target)
 			if err == nil {
+				pool.MarkSuccess(base, time.Since(started))
 				return conn, nil
 			}
-			log.Println("POST fallback WebSocket recovery failed:", err)
+			if hs, ok := err.(*httpStatusError); !ok || hs.StatusCode >= 500 {
+				pool.MarkFailure(base, err)
+			}
+			log.Printf("POST fallback WebSocket recovery failed via %s: %v", base, err)
 		}
 	}
 }
@@ -223,7 +269,6 @@ func postV2Request(payload []byte) (*v2.Response, error) {
 }
 
 func postV2RequestContext(ctx context.Context, payload []byte) (*v2.Response, error) {
-	endpoint := strings.TrimSuffix(flags.Endpoint, "/") + "/api/clients/v2/rpc?token=" + flags.Token
 	body := payload
 	compressed := false
 	if !flags.DisableCompression {
@@ -232,32 +277,65 @@ func postV2RequestContext(ctx context.Context, payload []byte) (*v2.Response, er
 			compressed = true
 		}
 	}
-	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if compressed {
-		req.Header.Set("Content-Encoding", "gzip")
-	}
 	client := dnsresolver.GetHTTPClientWithPreference(35*time.Second, flags.PreferIPVersion)
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
+	pool := endpointpool.Default()
+	tried := make(map[string]bool)
+	var lastErr error
+	for {
+		base, ok := pool.PickExcluding(tried)
+		if !ok {
+			break
+		}
+		tried[base] = true
+		endpoint := base + "/api/clients/v2/rpc?token=" + flags.Token
+		req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(body))
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if compressed {
+			req.Header.Set("Content-Encoding", "gzip")
+		}
+		started := time.Now()
+		resp, err := client.Do(req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			pool.MarkFailure(base, err)
+			lastErr = err
+			continue
+		}
+		bytesBody, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			pool.MarkFailure(base, readErr)
+			lastErr = readErr
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			err := &httpStatusError{StatusCode: resp.StatusCode, Status: resp.Status, Body: string(bytesBody)}
+			if resp.StatusCode >= 500 {
+				pool.MarkFailure(base, err)
+				lastErr = err
+				continue
+			}
+			return nil, err
+		}
+		rpcResp, parseErr := parseV2Response(bytesBody)
+		if parseErr != nil {
+			pool.MarkFailure(base, parseErr)
+			lastErr = parseErr
+			continue
+		}
+		pool.MarkSuccess(base, time.Since(started))
+		return rpcResp, nil
 	}
-	defer resp.Body.Close()
-	bytesBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no endpoints available")
 	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, &httpStatusError{StatusCode: resp.StatusCode, Status: resp.Status, Body: string(bytesBody)}
-	}
-	rpcResp, err := parseV2Response(bytesBody)
-	if err != nil {
-		return nil, err
-	}
-	return rpcResp, nil
+	return nil, lastErr
 }
 
 func processV2ResponseEvents(resp *v2.Response, onRestartRequired func()) {
@@ -423,7 +501,7 @@ func processV2Event(conn *ws.SafeConn, method string, params interface{}, eventI
 				shellIntegration = *p.ShellIntegration
 			}
 			retention := parseTerminalRetentionSeconds(p.RetentionSeconds)
-			go establishTerminalConnectionWithCwd(flags.Token, p.RequestID, flags.Endpoint, shellIntegration, retention, p.Cwd)
+			go establishTerminalConnectionWithCwd(flags.Token, p.RequestID, "", shellIntegration, retention, p.Cwd)
 			return true
 		} else {
 			log.Printf("bad v2 terminal params: %v", err)
@@ -509,15 +587,10 @@ func establishTerminalConnectionWithCwd(token, id, endpoint string, shellIntegra
 		terminalDialMu.Unlock()
 	}()
 
-	endpoint = strings.TrimSuffix(endpoint, "/") + "/api/clients/terminal?token=" + token + "&id=" + url.QueryEscape(id)
-	endpoint = "ws" + strings.TrimPrefix(endpoint, "http")
-
-	// 转换中文域名为 ASCII 兼容编码
-	if convertedEndpoint, err := utils.ConvertIDNToASCII(endpoint); err == nil {
-		endpoint = convertedEndpoint
-	} else {
-		log.Printf("Warning: Failed to convert Terminal WebSocket IDN to ASCII: %v", err)
-	}
+	usePool := strings.TrimSpace(endpoint) == ""
+	pool := endpointpool.Default()
+	tried := make(map[string]bool)
+	attemptedInRound := 0
 
 	// 会话保留期间持续重试，避免一次临时网络失败让终端请求永久丢失。
 	retryWindow := defaultTerminalRetryWindow
@@ -527,12 +600,43 @@ func establishTerminalConnectionWithCwd(token, id, endpoint string, shellIntegra
 	deadline := time.Now().Add(retryWindow)
 	established := false
 	for time.Now().Before(deadline) {
+		base := endpoint
+		if usePool {
+			var ok bool
+			base, ok = pool.PickExcluding(tried)
+			if !ok {
+				tried = make(map[string]bool)
+				attemptedInRound = 0
+				base, ok = pool.Pick()
+			}
+			if !ok {
+				log.Printf("Terminal session %s: no endpoints configured", id)
+				return
+			}
+			tried[base] = true
+			attemptedInRound++
+		}
+		target := strings.TrimSuffix(base, "/") + "/api/clients/terminal?token=" + token + "&id=" + url.QueryEscape(id)
+		target = "ws" + strings.TrimPrefix(target, "http")
+		if convertedEndpoint, err := utils.ConvertIDNToASCII(target); err == nil {
+			target = convertedEndpoint
+		} else {
+			log.Printf("Warning: Failed to convert Terminal WebSocket IDN to ASCII: %v", err)
+		}
 		dialer := newWSDialer()
-		conn, resp, err := dialer.Dial(endpoint, nil)
+		started := time.Now()
+		conn, resp, err := dialer.Dial(target, nil)
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
 		}
 		if err != nil {
+			if usePool {
+				if resp == nil {
+					pool.MarkFailure(base, err)
+				} else if resp.StatusCode >= 500 {
+					pool.MarkFailure(base, fmt.Errorf("HTTP %s", resp.Status))
+				}
+			}
 			if resp != nil && isTerminalPermanentReject(resp.StatusCode) {
 				log.Printf("Terminal session %s rejected by server (%s), closing local session", id, resp.Status)
 				terminal.CloseSession(id)
@@ -545,7 +649,11 @@ func establishTerminalConnectionWithCwd(token, id, endpoint string, shellIntegra
 			if established && !terminal.HasSession(id) {
 				return
 			}
-			log.Println("Failed to establish terminal connection, retrying in 15s:", err)
+			if usePool && attemptedInRound < pool.Len() {
+				log.Printf("Failed to establish terminal connection via %s, trying next endpoint: %v", base, err)
+				continue
+			}
+			log.Printf("Failed to establish terminal connection via %s, retrying in 15s: %v", base, err)
 			wait := 15 * time.Second
 			if remaining := time.Until(deadline); remaining < wait {
 				wait = remaining
@@ -554,6 +662,9 @@ func establishTerminalConnectionWithCwd(token, id, endpoint string, shellIntegra
 				time.Sleep(wait)
 			}
 			continue
+		}
+		if usePool {
+			pool.MarkSuccess(base, time.Since(started))
 		}
 
 		if flags.DisableWebSsh {

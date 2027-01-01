@@ -14,6 +14,16 @@ agent 参数可以通过命令行参数、环境变量或 JSON 配置文件传�
 ./doubao-cli --endpoint "https://example.com" --token "your-token"
 ```
 
+多端点（域名和 IP 可混合，逗号分隔或重复 `-e`）：
+
+```bash
+./doubao-cli -e https://panel.example.com -e https://1.2.3.4 -e http://5.6.7.8:80 --token "your-token"
+# 或：
+./doubao-cli -e https://panel.example.com,https://1.2.3.4,http://5.6.7.8:80 --token "your-token"
+```
+
+Agent 会对健康端点做 HTTP 请求轮询、WebSocket 断线重连时轮换端点；连接失败或 5xx 会立即标记该端点不可用并切换下一个，后台每 15 秒请求 `/api/version` 探测（不跟随重定向；5xx 视为不可用），恢复后自动重新纳入。裸域名/IP 未写 scheme 时默认 `https://`。
+
 使用环境变量：
 
 ```bash

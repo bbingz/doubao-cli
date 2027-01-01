@@ -1,0 +1,341 @@
+// Package endpointpool maintains a list of panel endpoints (domains or IPs)
+// with round-robin selection, passive failure marking, and periodic TCP/TLS
+// health probes.
+package endpointpool
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	pkg_flags "github.com/komari-monitor/komari-agent/cmd/flags"
+	"github.com/komari-monitor/komari-agent/dnsresolver"
+)
+
+const (
+	DefaultProbeInterval = 15 * time.Second
+	DefaultProbeTimeout  = 5 * time.Second
+)
+
+type entry struct {
+	base      string
+	healthy   bool
+	failures  int
+	lastError string
+	lastCheck time.Time
+	latency   time.Duration
+}
+
+// Entry is a read-only snapshot of one endpoint's state.
+type Entry struct {
+	Base      string
+	Healthy   bool
+	Failures  int
+	LastError string
+	LastCheck time.Time
+	Latency   time.Duration
+}
+
+type Pool struct {
+	raw   string
+	mu    sync.Mutex
+	items []*entry
+	next  int
+
+	probeInterval time.Duration
+	probeTimeout  time.Duration
+	startOnce     sync.Once
+}
+
+var (
+	defaultMu   sync.Mutex
+	defaultPool *Pool
+)
+
+// New parses a comma/semicolon/newline-separated endpoint list. Entries may be
+// full URLs with a domain or IP host; a bare host/IP defaults to https://.
+func New(raw string) (*Pool, error) {
+	parts := splitEndpointList(raw)
+	if len(parts) == 0 {
+		return nil, fmt.Errorf("no endpoints configured")
+	}
+	p := &Pool{
+		raw:           raw,
+		probeInterval: DefaultProbeInterval,
+		probeTimeout:  DefaultProbeTimeout,
+	}
+	seen := make(map[string]struct{}, len(parts))
+	for _, part := range parts {
+		normalized, err := normalizeEndpoint(part)
+		if err != nil {
+			return nil, err
+		}
+		if _, ok := seen[normalized]; ok {
+			continue
+		}
+		seen[normalized] = struct{}{}
+		p.items = append(p.items, &entry{base: normalized, healthy: true})
+	}
+	if len(p.items) == 0 {
+		return nil, fmt.Errorf("no endpoints configured")
+	}
+	return p, nil
+}
+
+func splitEndpointList(raw string) []string {
+	return strings.FieldsFunc(raw, func(r rune) bool {
+		switch r {
+		case ',', ';', '\n', '\r', '\t':
+			return true
+		}
+		return false
+	})
+}
+
+func normalizeEndpoint(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", fmt.Errorf("empty endpoint")
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid endpoint %q: %w", raw, err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("unsupported endpoint scheme %q in %q", u.Scheme, raw)
+	}
+	if u.Hostname() == "" {
+		return "", fmt.Errorf("endpoint %q has no host", raw)
+	}
+	u.Scheme = scheme
+	u.Path = strings.TrimRight(u.Path, "/")
+	u.RawPath = ""
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String(), nil
+}
+
+// Init replaces the process-wide default pool from a raw endpoint list.
+func Init(raw string) error {
+	p, err := New(raw)
+	if err != nil {
+		return err
+	}
+	defaultMu.Lock()
+	defaultPool = p
+	defaultMu.Unlock()
+	return nil
+}
+
+// Default returns the process-wide pool, lazily initialized from
+// flags.Endpoint (also keeps tests that assign GlobalConfig.Endpoint working).
+func Default() *Pool {
+	defaultMu.Lock()
+	defer defaultMu.Unlock()
+	if defaultPool == nil || defaultPool.raw != pkg_flags.GlobalConfig.Endpoint {
+		p, err := New(pkg_flags.GlobalConfig.Endpoint)
+		if err != nil {
+			// Callers should have validated via Init; keep an empty pool rather
+			// than panicking so the normal connect error path can report it.
+			p = &Pool{raw: pkg_flags.GlobalConfig.Endpoint, probeInterval: DefaultProbeInterval, probeTimeout: DefaultProbeTimeout}
+		}
+		defaultPool = p
+	}
+	return defaultPool
+}
+
+// Start launches background health probes. Safe to call multiple times.
+func (p *Pool) Start(ctx context.Context) {
+	p.startOnce.Do(func() {
+		go func() {
+			p.probeAll(ctx)
+			ticker := time.NewTicker(p.probeInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					p.probeAll(ctx)
+				}
+			}
+		}()
+	})
+}
+
+func (p *Pool) probeAll(ctx context.Context) {
+	bases := p.Endpoints()
+	var wg sync.WaitGroup
+	for _, base := range bases {
+		wg.Add(1)
+		go func(base string) {
+			defer wg.Done()
+			started := time.Now()
+			if err := p.probe(ctx, base); err != nil {
+				p.MarkFailure(base, err)
+				return
+			}
+			p.MarkSuccess(base, time.Since(started))
+		}(base)
+	}
+	wg.Wait()
+}
+
+func (p *Pool) probe(ctx context.Context, base string) error {
+	// Probe /api/version without following redirects:
+	//   - direct HTTPS panel -> 200
+	//   - HTTP:80 relay (only /api/clients* proxied) -> 301 to HTTPS, still reachable
+	//   - Cloudflare-proxied origin down -> CF returns 5xx, mark unhealthy
+	probeCtx, cancel := context.WithTimeout(ctx, p.probeTimeout)
+	defer cancel()
+	baseClient := dnsresolver.GetHTTPClientWithPreference(p.probeTimeout, pkg_flags.GlobalConfig.PreferIPVersion)
+	client := &http.Client{
+		Transport: baseClient.Transport,
+		Timeout:   p.probeTimeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, strings.TrimRight(base, "/")+"/api/version", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode >= 500 {
+		return fmt.Errorf("HTTP %s", resp.Status)
+	}
+	return nil
+}
+
+// Endpoints returns the configured base URLs in input order.
+func (p *Pool) Endpoints() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]string, 0, len(p.items))
+	for _, item := range p.items {
+		out = append(out, item.base)
+	}
+	return out
+}
+
+func (p *Pool) Len() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.items)
+}
+
+// Pick returns the next healthy endpoint in round-robin order, or the next
+// endpoint overall when every endpoint is currently marked unhealthy.
+func (p *Pool) Pick() (string, bool) {
+	return p.PickExcluding(nil)
+}
+
+// PickExcluding returns the next endpoint not present in tried, preferring
+// healthy entries. Callers mark failures so subsequent retries move on.
+func (p *Pool) PickExcluding(tried map[string]bool) (string, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := len(p.items)
+	if n == 0 {
+		return "", false
+	}
+	for pass := 0; pass < 2; pass++ {
+		for i := 0; i < n; i++ {
+			idx := (p.next + i) % n
+			item := p.items[idx]
+			if tried != nil && tried[item.base] {
+				continue
+			}
+			if pass == 0 && !item.healthy {
+				continue
+			}
+			p.next = (idx + 1) % n
+			return item.base, true
+		}
+	}
+	return "", false
+}
+
+func (p *Pool) findLocked(base string) *entry {
+	for _, item := range p.items {
+		if item.base == base {
+			return item
+		}
+	}
+	return nil
+}
+
+func (p *Pool) MarkSuccess(base string, latency time.Duration) {
+	p.mu.Lock()
+	item := p.findLocked(base)
+	if item == nil {
+		p.mu.Unlock()
+		return
+	}
+	wasHealthy := item.healthy
+	item.healthy = true
+	item.failures = 0
+	item.lastError = ""
+	item.lastCheck = time.Now()
+	item.latency = latency
+	p.mu.Unlock()
+	if !wasHealthy {
+		log.Printf("[endpoint] %s is healthy again", base)
+	}
+}
+
+func (p *Pool) MarkFailure(base string, err error) {
+	p.mu.Lock()
+	item := p.findLocked(base)
+	if item == nil {
+		p.mu.Unlock()
+		return
+	}
+	wasHealthy := item.healthy
+	item.healthy = false
+	item.failures++
+	item.lastCheck = time.Now()
+	if err != nil {
+		item.lastError = err.Error()
+	} else {
+		item.lastError = "request failed"
+	}
+	lastErr := item.lastError
+	p.mu.Unlock()
+	if wasHealthy {
+		log.Printf("[endpoint] %s marked unhealthy: %s", base, lastErr)
+	}
+}
+
+// Snapshot returns a copy of endpoint states for diagnostics/tests.
+func (p *Pool) Snapshot() []Entry {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]Entry, 0, len(p.items))
+	for _, item := range p.items {
+		out = append(out, Entry{
+			Base:      item.base,
+			Healthy:   item.healthy,
+			Failures:  item.failures,
+			LastError: item.lastError,
+			LastCheck: item.lastCheck,
+			Latency:   item.latency,
+		})
+	}
+	return out
+}

@@ -1,0 +1,109 @@
+package endpointpool
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"testing"
+	"time"
+)
+
+func TestNewParsesMixedDomainIPAndDeduplicates(t *testing.T) {
+	p, err := New("https://panel.example.com, http://1.2.3.4:8080/; 5.6.7.8\nhttps://panel.example.com")
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	want := []string{"https://panel.example.com", "http://1.2.3.4:8080", "https://5.6.7.8"}
+	if got := p.Endpoints(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("Endpoints() = %#v, want %#v", got, want)
+	}
+}
+
+func TestNewRejectsInvalidEndpoints(t *testing.T) {
+	for _, raw := range []string{"", "   ", "ftp://example.com", "https://"} {
+		if _, err := New(raw); err == nil {
+			t.Fatalf("New(%q) succeeded, want error", raw)
+		}
+	}
+}
+
+func TestRoundRobinAndUnhealthySkipping(t *testing.T) {
+	p, err := New("https://a.example,https://b.example,https://c.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := p.Pick(); got != "https://a.example" {
+		t.Fatalf("first Pick = %q", got)
+	}
+	p.MarkFailure("https://b.example", errors.New("down"))
+	if got, _ := p.Pick(); got != "https://c.example" {
+		t.Fatalf("Pick after b failure = %q, want c", got)
+	}
+	if got, _ := p.Pick(); got != "https://a.example" {
+		t.Fatalf("next Pick = %q, want a", got)
+	}
+	if got, _ := p.Pick(); got != "https://c.example" {
+		t.Fatalf("unhealthy b was not skipped, got %q", got)
+	}
+	p.MarkSuccess("https://b.example", time.Millisecond)
+	seen := map[string]bool{}
+	for i := 0; i < 3; i++ {
+		base, _ := p.Pick()
+		seen[base] = true
+	}
+	if !seen["https://b.example"] {
+		t.Fatal("recovered b was not selected again")
+	}
+}
+
+func TestAllUnhealthyFallsBackAndExclusion(t *testing.T) {
+	p, err := New("https://a.example,https://b.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.MarkFailure("https://a.example", errors.New("down"))
+	p.MarkFailure("https://b.example", errors.New("down"))
+	tried := map[string]bool{}
+	for i := 0; i < 2; i++ {
+		base, ok := p.PickExcluding(tried)
+		if !ok {
+			t.Fatalf("PickExcluding failed on attempt %d", i)
+		}
+		tried[base] = true
+	}
+	if _, ok := p.PickExcluding(tried); ok {
+		t.Fatal("PickExcluding returned an endpoint after all were tried")
+	}
+}
+
+func TestProbeReachability(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer srv.Close()
+	p, err := New(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.probe(context.Background(), srv.URL); err != nil {
+		t.Fatalf("probe reachable server: %v", err)
+	}
+	srv.Close()
+	if err := p.probe(context.Background(), srv.URL); err == nil {
+		t.Fatal("probe closed server succeeded, want error")
+	}
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "origin down", http.StatusBadGateway)
+	}))
+	defer bad.Close()
+	if err := p.probe(context.Background(), bad.URL); err == nil {
+		t.Fatal("probe 502 server succeeded, want error")
+	}
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://example.invalid/api/version", http.StatusMovedPermanently)
+	}))
+	defer redirect.Close()
+	if err := p.probe(context.Background(), redirect.URL); err != nil {
+		t.Fatalf("probe redirecting HTTP relay should be healthy: %v", err)
+	}
+}

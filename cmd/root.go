@@ -16,6 +16,7 @@ import (
 
 	"github.com/komari-monitor/komari-agent/dnsresolver"
 	"github.com/komari-monitor/komari-agent/internal/brand"
+	"github.com/komari-monitor/komari-agent/internal/endpointpool"
 	"github.com/komari-monitor/komari-agent/internal/procname"
 	"github.com/komari-monitor/komari-agent/monitoring/netstatic"
 	monitoring "github.com/komari-monitor/komari-agent/monitoring/unit"
@@ -57,6 +58,10 @@ var RootCmd = &cobra.Command{
 			fmt.Println(name)
 			return nil
 		}
+		if err := endpointpool.Init(flags.Endpoint); err != nil {
+			return fmt.Errorf("invalid --endpoint: %w", err)
+		}
+		log.Printf("Configured endpoints: %v", endpointpool.Default().Endpoints())
 		processName := flags.ProcessName
 		if processName == "" {
 			processName = procname.Default()
@@ -69,6 +74,7 @@ var RootCmd = &cobra.Command{
 		// 捕获中止信号，优雅退出
 		stopCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
+		endpointpool.Default().Start(stopCtx)
 
 		// One-shot removal of notices written by earlier upstream versions.
 		go cleanupLegacyArtifacts()
@@ -155,7 +161,33 @@ var RootCmd = &cobra.Command{
 	},
 }
 
+func mergeRepeatedEndpointFlags(args []string) []string {
+	var endpoints []string
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "-e" || arg == "--endpoint":
+			if i+1 < len(args) {
+				endpoints = append(endpoints, args[i+1])
+				i++
+			}
+		case strings.HasPrefix(arg, "--endpoint="):
+			endpoints = append(endpoints, strings.TrimPrefix(arg, "--endpoint="))
+		case strings.HasPrefix(arg, "-e="):
+			endpoints = append(endpoints, strings.TrimPrefix(arg, "-e="))
+		default:
+			out = append(out, arg)
+		}
+	}
+	if len(endpoints) > 0 {
+		out = append(out, "--endpoint="+strings.Join(endpoints, ","))
+	}
+	return out
+}
+
 func Execute() {
+	os.Args = mergeRepeatedEndpointFlags(os.Args)
 	for i, arg := range os.Args {
 		if arg == "-autoUpdate" || arg == "--autoUpdate" {
 			log.Println("WARNING: The -autoUpdate flag is deprecated in version 0.0.9 and later. Use --disable-auto-update to configure auto-update behavior.")
@@ -179,7 +211,7 @@ func Execute() {
 func init() {
 	RootCmd.PersistentFlags().StringVarP(&flags.Token, "token", "t", "", "API token")
 	//RootCmd.MarkPersistentFlagRequired("token")
-	RootCmd.PersistentFlags().StringVarP(&flags.Endpoint, "endpoint", "e", "", "API endpoint")
+	RootCmd.PersistentFlags().StringVarP(&flags.Endpoint, "endpoint", "e", "", "API endpoint(s): comma-separated URLs or repeated -e; each may be a domain or IP")
 	//RootCmd.MarkPersistentFlagRequired("endpoint")
 	RootCmd.PersistentFlags().StringVar(&flags.AutoDiscoveryKey, "auto-discovery", "", "Auto discovery key for the agent")
 	RootCmd.PersistentFlags().BoolVar(&flags.DisableAutoUpdate, "disable-auto-update", false, "Disable automatic updates")

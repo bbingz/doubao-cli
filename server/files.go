@@ -23,6 +23,7 @@ import (
 	pkg_flags "github.com/komari-monitor/komari-agent/cmd/flags"
 	"github.com/komari-monitor/komari-agent/dnsresolver"
 	"github.com/komari-monitor/komari-agent/internal/brand"
+	"github.com/komari-monitor/komari-agent/internal/endpointpool"
 	v2 "github.com/komari-monitor/komari-agent/protocol/v2"
 )
 
@@ -807,41 +808,61 @@ func matchFileContent(path, query, lowerQuery string) (searchMatch, bool) {
 }
 
 func postFileResult(result v2.FileResult) {
-	endpoint := strings.TrimSuffix(flags.Endpoint, "/") +
-		"/api/clients/v2/rpc?token=" + flags.Token
 	body := v2.NewRequest(nil, v2.MethodAgentFileResult, result)
 	client := dnsresolver.GetHTTPClientWithPreference(60*time.Second, flags.PreferIPVersion)
+	pool := endpointpool.Default()
+	tried := make(map[string]bool)
 	const maxAttempts = 4
+	var lastErr error
+	var lastStatus string
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		base, ok := pool.PickExcluding(tried)
+		if !ok {
+			tried = make(map[string]bool)
+			base, ok = pool.Pick()
+		}
+		if !ok {
+			break
+		}
+		tried[base] = true
+		endpoint := base + "/api/clients/v2/rpc?token=" + flags.Token
 		req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
 		if err != nil {
 			log.Printf("failed to create file result request: %v", err)
 			return
 		}
 		req.Header.Set("Content-Type", "application/json")
+		started := time.Now()
 		response, err := client.Do(req)
 		if response != nil {
 			_, _ = io.Copy(io.Discard, response.Body)
 			_ = response.Body.Close()
 		}
 		if err == nil && response != nil && response.StatusCode >= 200 && response.StatusCode < 300 {
+			pool.MarkSuccess(base, time.Since(started))
 			return
 		}
 		// A 4xx response is a definitive protocol/application rejection; retrying
 		// it only delays the caller and cannot restore the pending request.
 		if response != nil && response.StatusCode >= 400 && response.StatusCode < 500 {
-			log.Printf("file result endpoint returned %s", response.Status)
+			log.Printf("file result endpoint %s returned %s", base, response.Status)
 			return
+		}
+		if err != nil {
+			pool.MarkFailure(base, err)
+			lastErr = err
+		} else if response != nil {
+			pool.MarkFailure(base, fmt.Errorf("HTTP %s", response.Status))
+			lastStatus = response.Status
 		}
 		if attempt < maxAttempts {
 			time.Sleep(time.Duration(attempt) * 500 * time.Millisecond)
-			continue
 		}
-		if err != nil {
-			log.Printf("failed to return file result: %v", err)
-		} else if response != nil {
-			log.Printf("file result endpoint returned %s", response.Status)
-		}
+	}
+	if lastErr != nil {
+		log.Printf("failed to return file result: %v", lastErr)
+	} else if lastStatus != "" {
+		log.Printf("file result endpoint returned %s", lastStatus)
 	}
 }
 

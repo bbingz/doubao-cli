@@ -104,6 +104,29 @@ The SSH port stays on loopback by default. To publish it, pass
 firewall rule automatically; `--install-no-firewall-rule` skips it), or use the
 relay below and keep the socket private.
 
+## Multiple endpoints (domain + IP load balancing)
+
+`-e/--endpoint` accepts a comma-separated list and may be repeated; entries can
+be domains or literal IPs (bare hosts default to `https://`):
+
+```sh
+doubao-cli -e https://panel.example.com -e https://1.2.3.4 -e http://5.6.7.8:80
+doubao-cli -e https://panel.example.com,https://1.2.3.4
+```
+
+* `internal/endpointpool` parses/deduplicates endpoints, round-robins HTTP RPC
+  calls over healthy entries, and rotates WebSocket/terminal reconnect attempts.
+* A failed request or HTTP 5xx marks that endpoint unhealthy immediately and
+  the same request is retried on the next endpoint; all endpoints unhealthy
+  falls back to trying them all.
+* A background HTTP `/api/version` probe (5s timeout, every 15s, redirects not
+  followed) checks reachability and restores endpoints automatically; HTTP 5xx
+  (including Cloudflare 520-526 when the origin is down) marks unhealthy, while
+  the port-80 `/api/clients*` relay's 301 redirect counts as reachable. Domains still benefit from `dnsresolver`'s per-family Happy
+  Eyeballs across their A/AAAA records.
+* The installer config parsers merge repeated `-e/--endpoint` values into the
+  comma-separated `endpoint` field in `config.json`.
+
 ## SSH channel
 
 Enabled unless `--disable-web-ssh` is set. The listen address is

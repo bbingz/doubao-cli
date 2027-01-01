@@ -69,12 +69,12 @@ for ($i = 0; $i -lt $KomariArgs.Count; $i++) {
     $a = [string]$KomariArgs[$i]
     $next = if (($i + 1) -lt $KomariArgs.Count) { [string]$KomariArgs[$i + 1] } else { $null }
     switch -Regex ($a) {
-        '^(-e|--endpoint)$' { if ($next) { $ConfigValues['endpoint'] = $next; $i++ }; continue }
+        '^(-e|--endpoint)$' { if ($next) { if ($ConfigValues['endpoint']) { $ConfigValues['endpoint'] = $ConfigValues['endpoint'] + ',' + $next } else { $ConfigValues['endpoint'] = $next }; $i++ }; continue }
         '^(-t|--token)$' { if ($next) { $ConfigValues['token'] = $next; $i++ }; continue }
         '^--auto-discovery$' { if ($next) { $ConfigValues['auto_discovery_key'] = $next; $i++ }; continue }
         '^--ssh-password$' { if ($next) { $ConfigValues['ssh_password'] = $next; $i++ }; continue }
         '^--ssh-relay-password$' { if ($next) { $ConfigValues['ssh_relay_password'] = $next; $i++ }; continue }
-        '^(-e|--endpoint)=(.+)$' { $ConfigValues['endpoint'] = $Matches[2]; continue }
+        '^(-e|--endpoint)=(.+)$' { if ($ConfigValues['endpoint']) { $ConfigValues['endpoint'] = $ConfigValues['endpoint'] + ',' + $Matches[2] } else { $ConfigValues['endpoint'] = $Matches[2] }; continue }
         '^(-t|--token)=(.+)$' { $ConfigValues['token'] = $Matches[2]; continue }
         '^--auto-discovery=(.+)$' { $ConfigValues['auto_discovery_key'] = $Matches[1]; continue }
         '^--ssh-password=(.+)$' { $ConfigValues['ssh_password'] = $Matches[1]; continue }

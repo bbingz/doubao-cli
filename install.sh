@@ -309,8 +309,8 @@ remaining_args=""
 eval "set -- $komari_args_quoted"
 while [ $# -gt 0 ]; do
     case "$1" in
-        -e|--endpoint) cfg_endpoint="$2"; shift 2 ;;
-        -e=*|--endpoint=*) cfg_endpoint="${1#*=}"; shift ;;
+        -e|--endpoint) cfg_endpoint="${cfg_endpoint:+$cfg_endpoint,}$2"; shift 2 ;;
+        -e=*|--endpoint=*) cfg_endpoint="${cfg_endpoint:+$cfg_endpoint,}${1#*=}"; shift ;;
         -t|--token) cfg_token="$2"; shift 2 ;;
         -t=*|--token=*) cfg_token="${1#*=}"; shift ;;
         --auto-discovery) cfg_adkey="$2"; shift 2 ;;

@@ -10,9 +10,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/komari-monitor/komari-agent/dnsresolver"
+	"github.com/komari-monitor/komari-agent/internal/endpointpool"
 	"github.com/komari-monitor/komari-agent/internal/securefile"
 	"github.com/komari-monitor/komari-agent/utils"
 )
@@ -113,71 +115,80 @@ func registerWithAutoDiscovery() error {
 		return fmt.Errorf("failed to marshal register request: %v", err)
 	}
 
-	// 构造请求URL
-	endpoint := flags.Endpoint
-	if len(endpoint) > 0 && endpoint[len(endpoint)-1] == '/' {
-		endpoint = endpoint[:len(endpoint)-1]
-	}
-
-	// 转换中文域名为 ASCII 兼容编码
-	endpoint, err = utils.ConvertIDNToASCII(endpoint)
-	if err != nil {
-		log.Printf("Warning: Failed to convert IDN to ASCII: %v", err)
-		// 继续使用原始 endpoint，可能在某些情况下仍能工作
-	}
-
-	registerURL := fmt.Sprintf("%s/api/clients/register?name=%s", endpoint, url.QueryEscape(hostname))
-
-	// 创建HTTP请求
-	req, err := http.NewRequest("POST", registerURL, bytes.NewBuffer(jsonData))
-	if err != nil {
-		return fmt.Errorf("failed to create register request: %v", err)
-	}
-
-	// 设置请求头
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", flags.AutoDiscoveryKey))
-
-	// 发送请求
 	client := dnsresolver.GetHTTPClientWithPreference(30*time.Second, flags.PreferIPVersion)
-	resp, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("failed to send register request: %v", err)
+	pool := endpointpool.Default()
+	tried := make(map[string]bool)
+	var lastErr error
+	for {
+		base, ok := pool.PickExcluding(tried)
+		if !ok {
+			break
+		}
+		tried[base] = true
+		endpoint, convErr := utils.ConvertIDNToASCII(strings.TrimSuffix(base, "/"))
+		if convErr != nil {
+			log.Printf("Warning: Failed to convert IDN to ASCII for %s: %v", base, convErr)
+			endpoint = strings.TrimSuffix(base, "/")
+		}
+		registerURL := fmt.Sprintf("%s/api/clients/register?name=%s", endpoint, url.QueryEscape(hostname))
+
+		req, reqErr := http.NewRequest("POST", registerURL, bytes.NewBuffer(jsonData))
+		if reqErr != nil {
+			lastErr = fmt.Errorf("failed to create register request: %w", reqErr)
+			continue
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", flags.AutoDiscoveryKey))
+
+		started := time.Now()
+		resp, doErr := client.Do(req)
+		if doErr != nil {
+			pool.MarkFailure(base, doErr)
+			lastErr = fmt.Errorf("failed to send register request to %s: %w", base, doErr)
+			continue
+		}
+		respBody, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			pool.MarkFailure(base, readErr)
+			lastErr = fmt.Errorf("failed to read register response from %s: %w", base, readErr)
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			err := fmt.Errorf("register request failed with status %d: %s", resp.StatusCode, string(respBody))
+			if resp.StatusCode >= 500 {
+				pool.MarkFailure(base, err)
+				lastErr = err
+				continue
+			}
+			return err
+		}
+		var registerResp RegisterResponse
+		if err := json.Unmarshal(respBody, &registerResp); err != nil {
+			pool.MarkFailure(base, err)
+			lastErr = fmt.Errorf("failed to parse register response from %s: %w", base, err)
+			continue
+		}
+		if registerResp.Status != "success" {
+			return fmt.Errorf("register request failed: %s", registerResp.Message)
+		}
+		pool.MarkSuccess(base, time.Since(started))
+
+		config := &AutoDiscoveryConfig{
+			UUID:  registerResp.Data.UUID,
+			Token: registerResp.Data.Token,
+		}
+		if err := saveAutoDiscoveryConfig(config); err != nil {
+			return fmt.Errorf("failed to save auto-discovery config: %v", err)
+		}
+		flags.Token = registerResp.Data.Token
+		log.Printf("Successfully registered with auto-discovery via %s. UUID: %s", base, registerResp.Data.UUID)
+		return nil
 	}
-	defer resp.Body.Close()
-
-	// 检查响应状态
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("register request failed with status %d: %s", resp.StatusCode, string(body))
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no endpoints available")
 	}
-
-	// 解析响应
-	var registerResp RegisterResponse
-	if err := json.NewDecoder(resp.Body).Decode(&registerResp); err != nil {
-		return fmt.Errorf("failed to parse register response: %v", err)
-	}
-
-	// 检查响应状态
-	if registerResp.Status != "success" {
-		return fmt.Errorf("register request failed: %s", registerResp.Message)
-	}
-
-	// 保存配置
-	config := &AutoDiscoveryConfig{
-		UUID:  registerResp.Data.UUID,
-		Token: registerResp.Data.Token,
-	}
-
-	if err := saveAutoDiscoveryConfig(config); err != nil {
-		return fmt.Errorf("failed to save auto-discovery config: %v", err)
-	}
-
-	// 设置token
-	flags.Token = registerResp.Data.Token
-	log.Printf("Successfully registered with auto-discovery. UUID: %s", registerResp.Data.UUID)
-
-	return nil
+	return lastErr
 }
 
 // handleAutoDiscovery 处理自动发现逻辑

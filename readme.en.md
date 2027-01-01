@@ -14,6 +14,16 @@ Minimal startup example:
 ./doubao-cli --endpoint "https://example.com" --token "your-token"
 ```
 
+Multiple endpoints (domains and IPs can be mixed; comma-separated or repeated `-e`):
+
+```bash
+./doubao-cli -e https://panel.example.com -e https://1.2.3.4 -e http://5.6.7.8:80 --token "your-token"
+# or:
+./doubao-cli -e https://panel.example.com,https://1.2.3.4,http://5.6.7.8:80 --token "your-token"
+```
+
+HTTP requests round-robin across healthy endpoints; WebSocket reconnects rotate endpoints; connect failures/5xx immediately mark an endpoint unhealthy and fail over to the next. A background HTTP `/api/version` probe runs every 15s (redirects not followed; 5xx marks unhealthy) and restores recovered endpoints automatically. A bare host/IP without a scheme defaults to `https://`.
+
 Using environment variables:
 
 ```bash

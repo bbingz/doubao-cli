@@ -5,10 +5,10 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/komari-monitor/komari-agent/dnsresolver"
+	"github.com/komari-monitor/komari-agent/internal/endpointpool"
 	monitoring "github.com/komari-monitor/komari-agent/monitoring/unit"
 	"github.com/komari-monitor/komari-agent/protocol/transport"
 	v2 "github.com/komari-monitor/komari-agent/protocol/v2"
@@ -68,7 +68,6 @@ func tryUploadData(data map[string]interface{}) error {
 }
 
 func tryUploadDataWithProtocol(data map[string]interface{}) error {
-	endpoint := strings.TrimSuffix(flags.Endpoint, "/") + "/api/clients/v2/rpc?token=" + flags.Token
 	payload := v2.BuildBasicInfoPayload(data)
 	body := payload
 	compressed := false
@@ -79,37 +78,61 @@ func tryUploadDataWithProtocol(data map[string]interface{}) error {
 		}
 	}
 
-	req, err := http.NewRequest("POST", endpoint, bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if compressed {
-		req.Header.Set("Content-Encoding", "gzip")
-	}
-
 	client := dnsresolver.GetHTTPClientWithPreference(30*time.Second, flags.PreferIPVersion)
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return err
-	}
-	message := string(respBody)
-
-	if resp.StatusCode != http.StatusOK {
-		return &httpStatusError{StatusCode: resp.StatusCode, Status: resp.Status, Body: message}
-	}
-	if len(bytes.TrimSpace(respBody)) > 0 {
-		if _, err := parseV2Response(respBody); err != nil {
+	pool := endpointpool.Default()
+	tried := make(map[string]bool)
+	var lastErr error
+	for {
+		base, ok := pool.PickExcluding(tried)
+		if !ok {
+			break
+		}
+		tried[base] = true
+		endpoint := base + "/api/clients/v2/rpc?token=" + flags.Token
+		req, err := http.NewRequest("POST", endpoint, bytes.NewReader(body))
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if compressed {
+			req.Header.Set("Content-Encoding", "gzip")
+		}
+		started := time.Now()
+		resp, err := client.Do(req)
+		if err != nil {
+			pool.MarkFailure(base, err)
+			lastErr = err
+			continue
+		}
+		respBody, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			pool.MarkFailure(base, readErr)
+			lastErr = readErr
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			err := &httpStatusError{StatusCode: resp.StatusCode, Status: resp.Status, Body: string(respBody)}
+			if resp.StatusCode >= 500 {
+				pool.MarkFailure(base, err)
+				lastErr = err
+				continue
+			}
 			return err
 		}
+		if len(bytes.TrimSpace(respBody)) > 0 {
+			if _, err := parseV2Response(respBody); err != nil {
+				pool.MarkFailure(base, err)
+				lastErr = err
+				continue
+			}
+		}
+		pool.MarkSuccess(base, time.Since(started))
+		return nil
 	}
-
-	return nil
+	if lastErr == nil {
+		lastErr = &httpStatusError{StatusCode: 0, Status: "no endpoints available"}
+	}
+	return lastErr
 }
