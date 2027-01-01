@@ -38,9 +38,13 @@ Agent 可以按固定周期（默认 12h，可设 8h/12h/24h 或任意 Go durati
 - `--bootstrap-url` / `--ota-url`：清单 URL，可逗号分隔多个；也可以不填 `-e`，只靠清单启动（首次成功前会持续重试）。
 - `--bootstrap-interval`：`8h`、`12h`、`24h`、`30m` 或纯数字小时；范围 1 分钟～7 天，带 ±10% 抖动。
 - `--bootstrap-cache`：缓存路径，默认 `<state dir>/endpoints-cache.json`（0600，原子写）。
-- 静态 `-e` 始终保留作为兜底；清单端点作为动态端点加入轮询；清单刷新不会强制断开现有 WS/terminal，新请求/重连使用新池。
+- `--bootstrap-pubkey`（环境变量 `AGENT_BOOTSTRAP_PUBKEY`，config 字段 `bootstrap_pubkey`）：Ed25519 公钥（64 位 hex 或 base64）。配置后每个清单响应必须带 `X-Komari-Signature: base64(ed25519(raw body))`，缺签名/格式错/验签失败一律拒绝；缓存保存原文与签名，重载时重新验签。留空则跳过验签，每个进程只打一次警告（兼容旧部署）。
+- 清单 URL 必须 `https://`（仅 loopback 允许 `http://` 便于本地测试）；重定向降级到非 loopback HTTP 会被拒绝。
+- `expires_at` 如存在必须是 RFC3339 且未过期，否则拒绝整个清单；启动时过期/格式错误的缓存直接拒绝加载（不会应用其中端点）。
+- `interval_seconds`（>0）会覆盖 `--bootstrap-interval`，钳制在 1 分钟～7 天并写入缓存；`--bootstrap-interval` 作为初始值/缺省值。
+- 静态 `-e` 始终保留作为兜底；清单端点作为动态端点加入轮询；新加入的动态端点先标记为不健康，需经 `/api/version` 探测或一次成功请求确认后才优先使用；清单刷新不会强制断开现有 WS/terminal，新请求/重连使用新池。
 - 失败保留旧动态清单 + 静态端点，按 1m→2m→…→1h 退避重试；支持 `ETag`/`If-None-Match` 304。
-- 清单版本号回退会被拒绝；`expires_at` 过期只打警告并按最后已知配置继续用（可用性优先）。
+- 清单版本号回退会被拒绝。
 
 清单示例（`endpoints` 支持字符串或 `{"url":"..."}` 对象）：
 

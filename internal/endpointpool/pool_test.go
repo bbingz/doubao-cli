@@ -202,3 +202,33 @@ func TestSanitizeErrorRedactsCredentials(t *testing.T) {
 		t.Fatalf("SanitizeError leaked response body: %q", got)
 	}
 }
+
+func TestSetDynamicNewEntriesStartUnhealthyUntilProbed(t *testing.T) {
+	p, err := New("https://static.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.SetDynamic([]string{"https://dyn.example"})
+	snap := p.Snapshot()
+	if len(snap) != 2 {
+		t.Fatalf("snapshot entries = %d, want 2", len(snap))
+	}
+	if !snap[0].Healthy || snap[1].Healthy {
+		t.Fatalf("after SetDynamic static healthy=%v dynamic healthy=%v, want true/false", snap[0].Healthy, snap[1].Healthy)
+	}
+	// Even when the round-robin cursor points at the new dynamic entry, Pick
+	// must prefer the already-healthy static endpoint.
+	p.next = 1
+	if got, _ := p.Pick(); got != "https://static.example" {
+		t.Fatalf("Pick = %q, want healthy static endpoint while dynamic is unprobed", got)
+	}
+	// A successful probe promotes it, and later refreshes keep that state.
+	p.MarkSuccess("https://dyn.example", time.Millisecond)
+	if snap := p.Snapshot(); !snap[1].Healthy {
+		t.Fatalf("dynamic endpoint not healthy after MarkSuccess: %+v", snap[1])
+	}
+	p.SetDynamic([]string{"https://dyn.example"})
+	if snap := p.Snapshot(); !snap[1].Healthy {
+		t.Fatalf("refresh reset health of existing dynamic endpoint: %+v", snap[1])
+	}
+}

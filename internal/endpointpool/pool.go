@@ -334,7 +334,10 @@ func (p *Pool) SetDynamic(bases []string) {
 			items = append(items, existing)
 			continue
 		}
-		items = append(items, &entry{base: base, healthy: true})
+		// A newly announced endpoint stays unhealthy until the background probe
+		// (or a successful request) confirms it, so an untested/bad entry is not
+		// preferred over already healthy endpoints.
+		items = append(items, &entry{base: base, healthy: false})
 	}
 	oldCount := 0
 	for _, item := range p.items {

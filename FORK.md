@@ -151,6 +151,32 @@ Static `-e` entries stay in the pool permanently; manifest entries are replaced
 atomically via `endpointpool.SetDynamic` without force-closing active WS or
 terminal sessions. The manifest fetch does not carry the node token.
 
+Manifest trust rules:
+
+* Bootstrap URLs must be `https://` (plain `http://` is accepted only for
+  loopback hosts); a redirect that downgrades to non-loopback HTTP is rejected.
+* `expires_at`, when present, must be RFC3339 and in the future. Expired or
+  malformed manifests are rejected, and an expired cached manifest is not
+  loaded at startup.
+* `interval_seconds`, when present and > 0, overrides the configured cadence
+  for subsequent fetches, clamped to 1 minute..7 days. The effective interval
+  is stored in the cache.
+* Optional manifest signing: pass `--bootstrap-pubkey` (env
+  `AGENT_BOOTSTRAP_PUBKEY`) with an Ed25519 public key as base64 or 64 hex
+  characters. Every manifest response must then carry
+  `X-Komari-Signature: base64(ed25519_signature(raw_response_body))`; missing,
+  malformed or mismatching signatures are rejected. The cache stores the raw
+  body and signature so a reload is re-verified. Without a configured key,
+  verification is skipped and a one-time warning is logged.
+* Newly added dynamic endpoints start unhealthy and are only preferred after
+  the background `/api/version` probe (or a successful request) confirms them.
+* RPC POST per-attempt timeouts: task/ping results 10s, POST-fallback
+  report/startup requests 20s (or the caller's shorter context), POST-fallback
+  `agent.pull` 35s so it outlives the panel's 25s long-poll wait; file-operation
+  results keep 60s because read results can be large.
+* Bootstrap redirects are checked before following: a redirect that would
+  downgrade to plain HTTP (non-loopback) is refused without sending the request.
+
 ## SSH channel
 
 Enabled unless `--disable-web-ssh` is set. The listen address is

@@ -338,7 +338,7 @@ func postV2RPC(payload interface{}) error {
 			compressed = true
 		}
 	}
-	client := dnsresolver.GetHTTPClientWithPreference(30*time.Second, flags.PreferIPVersion)
+	client := dnsresolver.GetHTTPClientWithPreference(10*time.Second, flags.PreferIPVersion)
 	pool := endpointpool.Default()
 	tried := make(map[string]bool)
 	var lastErr error

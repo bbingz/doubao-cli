@@ -809,6 +809,9 @@ func matchFileContent(path, query, lowerQuery string) (searchMatch, bool) {
 
 func postFileResult(result v2.FileResult) {
 	body := v2.NewRequest(nil, v2.MethodAgentFileResult, result)
+	// File read results can carry large payloads; keep the longer per-attempt
+	// timeout here (unlike the small RPC/result posts) and rely on the
+	// four-attempt endpoint rotation below for failover.
 	client := dnsresolver.GetHTTPClientWithPreference(60*time.Second, flags.PreferIPVersion)
 	pool := endpointpool.Default()
 	tried := make(map[string]bool)

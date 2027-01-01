@@ -10,6 +10,7 @@ type Config struct {
 	BootstrapURL        string  `json:"bootstrap_url" env:"AGENT_BOOTSTRAP_URL"`                   // 定期拉取回联地址清单的 URL（可逗号分隔多个）
 	BootstrapInterval   string  `json:"bootstrap_interval" env:"AGENT_BOOTSTRAP_INTERVAL"`         // 拉取周期，如 8h/12h/24h，默认 12h
 	BootstrapCache      string  `json:"bootstrap_cache" env:"AGENT_BOOTSTRAP_CACHE"`               // 清单缓存文件路径
+	BootstrapPubKey     string  `json:"bootstrap_pubkey" env:"AGENT_BOOTSTRAP_PUBKEY"`             // 清单 Ed25519 签名公钥（base64 或 hex）；留空则不强制验签
 	Interval            float64 `json:"interval" env:"AGENT_INTERVAL"`                             // 数据采集间隔，单位秒
 	IgnoreUnsafeCert    bool    `json:"ignore_unsafe_cert" env:"AGENT_IGNORE_UNSAFE_CERT"`         // 忽略不安全的证书
 	MaxRetries          int     `json:"max_retries" env:"AGENT_MAX_RETRIES"`                       // 最大重试次数

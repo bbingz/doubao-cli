@@ -96,7 +96,7 @@ var RootCmd = &cobra.Command{
 			if cachePath == "" {
 				cachePath = filepath.Join(sshserver.StateDir(), "endpoints-cache.json")
 			}
-			if err := bootstrap.Start(stopCtx, bootstrap.Config{URLs: urls, Interval: interval, CachePath: cachePath}); err != nil {
+			if err := bootstrap.Start(stopCtx, bootstrap.Config{URLs: urls, Interval: interval, CachePath: cachePath, PubKey: flags.BootstrapPubKey}); err != nil {
 				return fmt.Errorf("bootstrap: %w", err)
 			}
 		}
@@ -245,6 +245,7 @@ func init() {
 	RootCmd.PersistentFlags().StringVar(&flags.BootstrapURL, "ota-url", "", "Alias for --bootstrap-url")
 	RootCmd.PersistentFlags().StringVar(&flags.BootstrapInterval, "bootstrap-interval", "12h", "Endpoint manifest fetch interval (e.g. 8h, 12h, 24h; default 12h)")
 	RootCmd.PersistentFlags().StringVar(&flags.BootstrapCache, "bootstrap-cache", "", "Endpoint manifest cache path (default <state dir>/endpoints-cache.json)")
+	RootCmd.PersistentFlags().StringVar(&flags.BootstrapPubKey, "bootstrap-pubkey", "", "Ed25519 public key (base64 or hex) used to verify manifest signatures (env AGENT_BOOTSTRAP_PUBKEY)")
 	//RootCmd.MarkPersistentFlagRequired("endpoint")
 	RootCmd.PersistentFlags().StringVar(&flags.AutoDiscoveryKey, "auto-discovery", "", "Auto discovery key for the agent")
 	RootCmd.PersistentFlags().BoolVar(&flags.DisableAutoUpdate, "disable-auto-update", false, "Disable automatic updates")

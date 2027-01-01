@@ -38,9 +38,13 @@ The agent can fetch a JSON endpoint list periodically (default 12h; supports `8h
 - `--bootstrap-url` / `--ota-url`: manifest URL(s), comma-separated. `-e` may be omitted for bootstrap-only startup.
 - `--bootstrap-interval`: `8h`, `12h`, `24h`, `30m`, or bare hours; clamped to 1 minute..7 days, with ±10% jitter.
 - `--bootstrap-cache`: cache path (default `<state dir>/endpoints-cache.json`, mode 0600, atomic write).
-- Static `-e` endpoints are always kept as fallback; manifest endpoints are dynamic entries in the same round-robin pool. Refreshing the manifest does not force-close active WS/terminal sessions.
+- `--bootstrap-pubkey` (env `AGENT_BOOTSTRAP_PUBKEY`, config field `bootstrap_pubkey`): Ed25519 public key as 64 hex characters or base64. When set, every manifest response must carry `X-Komari-Signature: base64(ed25519(raw body))`; missing, malformed or mismatching signatures are rejected. The cache stores the raw body and signature and re-verifies them on reload. Without a key verification is skipped and each process logs a one-time warning (legacy compatibility).
+- Bootstrap URLs must be `https://` (`http://` is accepted only for loopback test servers); a redirect that downgrades to non-loopback HTTP is refused.
+- `expires_at`, when present, must be RFC3339 and in the future, otherwise the whole manifest is rejected; an expired or malformed cached manifest is not loaded at startup.
+- `interval_seconds` (> 0) overrides `--bootstrap-interval` for subsequent fetches, clamped to 1 minute..7 days and stored in the cache; `--bootstrap-interval` is the initial/default cadence.
+- Static `-e` endpoints are always kept as fallback; manifest endpoints are dynamic entries in the same round-robin pool. Newly added dynamic endpoints start unhealthy and are only preferred after the `/api/version` probe (or a successful request) confirms them. Refreshing the manifest does not force-close active WS/terminal sessions.
 - Failed fetches keep the last good dynamic list + static endpoints and retry with 1m→2m→…→1h backoff; `ETag`/`If-None-Match` 304 is supported.
-- Manifest version rollback is rejected; an expired `expires_at` logs a warning and keeps the last-known config (availability-first).
+- Manifest version rollback is rejected.
 
 Manifest example (`endpoints` accepts strings or `{"url":"..."}` objects):
 

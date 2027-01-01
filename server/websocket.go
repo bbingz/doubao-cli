@@ -27,6 +27,16 @@ import (
 )
 
 var (
+	// rpcRequestTimeout bounds one POST /api/clients/v2/rpc attempt for small
+	// RPCs such as reports.
+	rpcRequestTimeout = 20 * time.Second
+	// pullRequestTimeout must stay above the panel's 25s POST long-poll wait
+	// for agent.pull (allowWait=true); otherwise every idle pull times out and
+	// marks the endpoint unhealthy. A shorter caller context still wins.
+	pullRequestTimeout = 35 * time.Second
+)
+
+var (
 	v2AckMu        sync.Mutex
 	v2AckEventIDs  []string
 	v2SeenEvents   = make(map[string]time.Time)
@@ -326,7 +336,7 @@ func runV2PullLoop(ctx context.Context, onRestartRequired func()) {
 			"capabilities":  []string{"exec", "ping", "message", "event", "terminal", "file", "startup_config", "switch_version"},
 			"ack_event_ids": ackIDs,
 		})
-		resp, err := postV2RequestContext(ctx, payload)
+		resp, err := postV2PullRequestContext(ctx, payload)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -362,6 +372,15 @@ func postV2Request(payload []byte) (*v2.Response, error) {
 }
 
 func postV2RequestContext(ctx context.Context, payload []byte) (*v2.Response, error) {
+	return postV2RequestContextWithTimeout(ctx, payload, rpcRequestTimeout)
+}
+
+// postV2PullRequestContext uses the longer long-poll timeout for agent.pull.
+func postV2PullRequestContext(ctx context.Context, payload []byte) (*v2.Response, error) {
+	return postV2RequestContextWithTimeout(ctx, payload, pullRequestTimeout)
+}
+
+func postV2RequestContextWithTimeout(ctx context.Context, payload []byte, timeout time.Duration) (*v2.Response, error) {
 	body := payload
 	compressed := false
 	if !flags.DisableCompression {
@@ -370,7 +389,7 @@ func postV2RequestContext(ctx context.Context, payload []byte) (*v2.Response, er
 			compressed = true
 		}
 	}
-	client := dnsresolver.GetHTTPClientWithPreference(35*time.Second, flags.PreferIPVersion)
+	client := dnsresolver.GetHTTPClientWithPreference(timeout, flags.PreferIPVersion)
 	pool := endpointpool.Default()
 	tried := make(map[string]bool)
 	var lastErr error

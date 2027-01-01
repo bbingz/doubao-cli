@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/komari-monitor/komari-agent/internal/endpointpool"
 )
 
 func TestPostV2RPCFailsOverOn4xx(t *testing.T) {
@@ -215,5 +216,41 @@ func TestSendDownloadStreamRetriesNextEndpoint(t *testing.T) {
 				t.Fatalf("hits bad=%d good=%d, want 1/1", badHits.Load(), goodHits.Load())
 			}
 		})
+	}
+}
+
+func TestRunV2PullLoopToleratesLongPollWait(t *testing.T) {
+	// The panel's POST agent.pull waits up to 25s for events. The pull request
+	// must use pullRequestTimeout, not the shorter rpcRequestTimeout, or every
+	// idle pull times out and marks the endpoint unhealthy.
+	oldRPC, oldPull := rpcRequestTimeout, pullRequestTimeout
+	rpcRequestTimeout = 100 * time.Millisecond
+	pullRequestTimeout = 2 * time.Second
+	defer func() { rpcRequestTimeout, pullRequestTimeout = oldRPC, oldPull }()
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		// Longer than rpcRequestTimeout, shorter than pullRequestTimeout.
+		time.Sleep(300 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":"1","result":{"status":"success","events":[]}}`))
+	}))
+	defer srv.Close()
+
+	oldEndpoint, oldToken := flags.Endpoint, flags.Token
+	flags.Endpoint, flags.Token = srv.URL, "test-token"
+	defer func() { flags.Endpoint, flags.Token = oldEndpoint, oldToken }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
+	defer cancel()
+	runV2PullLoop(ctx, nil)
+
+	if hits.Load() != 1 {
+		t.Fatalf("pull loop made %d requests, want 1", hits.Load())
+	}
+	snap := endpointpool.Default().Snapshot()
+	if len(snap) != 1 || !snap[0].Healthy {
+		t.Fatalf("endpoint snapshot = %+v, want healthy after successful long-poll pull", snap)
 	}
 }

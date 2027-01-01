@@ -5,12 +5,16 @@ package bootstrap
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"math/rand"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -32,6 +36,9 @@ const (
 	maxManifestSize = 64 * 1024
 	maxEndpoints    = 64
 	fetchTimeout    = 15 * time.Second
+	// SignatureHeader carries the base64 Ed25519 signature of the exact
+	// manifest response body when manifest signing is enabled.
+	SignatureHeader = "X-Komari-Signature"
 )
 
 // Config describes one bootstrap manager.
@@ -39,6 +46,9 @@ type Config struct {
 	URLs      []string
 	Interval  time.Duration
 	CachePath string
+	// PubKey is the Ed25519 public key (base64 or hex) used to verify
+	// manifests. Empty keeps signature verification optional.
+	PubKey string
 }
 
 // ParseInterval accepts Go durations ("8h", "12h", "24h", "30m") and bare
@@ -89,12 +99,58 @@ func ParseURLs(raw string) ([]string, error) {
 		if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
 			return nil, fmt.Errorf("invalid bootstrap URL %q", part)
 		}
+		// Manifest URLs are authoritative endpoint input: plain HTTP is only
+		// tolerated for loopback test servers.
+		if u.Scheme == "http" && !isLoopbackHost(u.Hostname()) {
+			return nil, fmt.Errorf("bootstrap URL %q must use https", part)
+		}
 		out = append(out, u.String())
 	}
 	if len(out) == 0 {
 		return nil, errors.New("no bootstrap URLs configured")
 	}
 	return out, nil
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// checkBootstrapRedirect rejects redirects that would downgrade a manifest
+// fetch to plain HTTP before the request is sent to the insecure target.
+// Loopback HTTP stays allowed for local test servers.
+func checkBootstrapRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if req.URL.Scheme != "https" && !isLoopbackHost(req.URL.Hostname()) {
+		return fmt.Errorf("bootstrap redirect to insecure URL %s", endpointpool.SanitizeText(req.URL.String()))
+	}
+	return nil
+}
+
+// ParsePublicKey accepts an Ed25519 public key as 64 hex characters or as
+// base64 (standard or URL-safe, padded or not).
+func ParsePublicKey(raw string) (ed25519.PublicKey, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, errors.New("empty public key")
+	}
+	if len(raw) == ed25519.PublicKeySize*2 {
+		if b, err := hex.DecodeString(raw); err == nil && len(b) == ed25519.PublicKeySize {
+			return ed25519.PublicKey(b), nil
+		}
+	}
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+		if b, err := enc.DecodeString(raw); err == nil && len(b) == ed25519.PublicKeySize {
+			return ed25519.PublicKey(b), nil
+		}
+	}
+	return nil, errors.New("public key must be an Ed25519 key encoded as base64 or 64 hex characters")
 }
 
 type manifest struct {
@@ -113,15 +169,19 @@ type cacheFile struct {
 	Endpoints       []string `json:"endpoints"`
 	ETag            string   `json:"etag,omitempty"`
 	FetchedAt       string   `json:"fetched_at,omitempty"`
+	Body            string   `json:"body,omitempty"`
+	Signature       string   `json:"signature,omitempty"`
 }
 
 type Manager struct {
-	cfg      Config
-	client   *http.Client
-	rand     *rand.Rand
-	interval time.Duration
-	lastVer  int
-	etag     string
+	cfg            Config
+	client         *http.Client
+	rand           *rand.Rand
+	interval       time.Duration
+	lastVer        int
+	etag           string
+	pubKey         ed25519.PublicKey
+	warnedUnsigned bool
 }
 
 // Start loads the last cached manifest synchronously, then launches the
@@ -136,11 +196,25 @@ func Start(ctx context.Context, cfg Config) error {
 	if cfg.Interval < MinInterval || cfg.Interval > MaxInterval {
 		return fmt.Errorf("bootstrap interval %s out of range", cfg.Interval)
 	}
+	var pubKey ed25519.PublicKey
+	if strings.TrimSpace(cfg.PubKey) != "" {
+		parsed, err := ParsePublicKey(cfg.PubKey)
+		if err != nil {
+			return fmt.Errorf("bootstrap public key: %w", err)
+		}
+		pubKey = parsed
+	}
+	baseClient := dnsresolver.GetHTTPClientWithPreference(fetchTimeout, pkg_flags.GlobalConfig.PreferIPVersion)
 	m := &Manager{
-		cfg:      cfg,
-		client:   dnsresolver.GetHTTPClientWithPreference(fetchTimeout, pkg_flags.GlobalConfig.PreferIPVersion),
+		cfg: cfg,
+		client: &http.Client{
+			Transport:     baseClient.Transport,
+			Timeout:       fetchTimeout,
+			CheckRedirect: checkBootstrapRedirect,
+		},
 		rand:     rand.New(rand.NewSource(time.Now().UnixNano())),
 		interval: cfg.Interval,
+		pubKey:   pubKey,
 	}
 	if err := m.loadCache(); err != nil {
 		log.Printf("[bootstrap] no usable cache: %v", err)
@@ -207,6 +281,23 @@ func (m *Manager) loadCache() error {
 	if err := json.Unmarshal(data, &c); err != nil {
 		return fmt.Errorf("parse cache: %w", err)
 	}
+	if m.pubKey != nil {
+		if strings.TrimSpace(c.Signature) == "" || c.Body == "" {
+			return errors.New("cached manifest is not signed")
+		}
+		if err := verifyManifestSignature(m.pubKey, []byte(c.Body), c.Signature); err != nil {
+			return fmt.Errorf("cached manifest signature: %w", err)
+		}
+	}
+	if c.ExpiresAt != "" {
+		t, err := time.Parse(time.RFC3339, c.ExpiresAt)
+		if err != nil {
+			return fmt.Errorf("cached manifest has invalid expires_at: %w", err)
+		}
+		if !time.Now().Before(t) {
+			return fmt.Errorf("cached manifest expired at %s", c.ExpiresAt)
+		}
+	}
 	if c.Version > 0 && c.Version < m.lastVer {
 		return fmt.Errorf("cached version %d is older than current %d", c.Version, m.lastVer)
 	}
@@ -222,10 +313,8 @@ func (m *Manager) loadCache() error {
 	endpointpool.Default().SetDynamic(endpoints)
 	m.lastVer = c.Version
 	m.etag = c.ETag
-	if c.ExpiresAt != "" {
-		if t, err := time.Parse(time.RFC3339, c.ExpiresAt); err == nil && time.Now().After(t) {
-			log.Printf("[bootstrap] warning: cached manifest expired at %s; keeping it as last-known fallback", c.ExpiresAt)
-		}
+	if c.IntervalSeconds > 0 {
+		m.interval, _ = intervalFromSeconds(c.IntervalSeconds)
 	}
 	log.Printf("[bootstrap] loaded %d cached endpoints (version %d) from %s", len(endpoints), c.Version, m.cfg.CachePath)
 	return nil
@@ -237,7 +326,7 @@ func (m *Manager) fetchOnce(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		status, body, etag, err := m.fetchURL(ctx, rawURL)
+		status, body, etag, signature, err := m.fetchURL(ctx, rawURL)
 		if err != nil {
 			lastErr = err
 			log.Printf("[bootstrap] %s failed: %s", endpointpool.SanitizeText(rawURL), endpointpool.SanitizeError(err))
@@ -247,7 +336,7 @@ func (m *Manager) fetchOnce(ctx context.Context) error {
 			log.Printf("[bootstrap] %s not modified (304)", endpointpool.SanitizeText(rawURL))
 			return nil
 		}
-		if err := m.applyManifest(body, etag, rawURL); err != nil {
+		if err := m.applyManifest(body, etag, signature, rawURL); err != nil {
 			lastErr = err
 			log.Printf("[bootstrap] %s invalid manifest: %s", endpointpool.SanitizeText(rawURL), endpointpool.SanitizeError(err))
 			continue
@@ -260,12 +349,12 @@ func (m *Manager) fetchOnce(ctx context.Context) error {
 	return lastErr
 }
 
-func (m *Manager) fetchURL(ctx context.Context, rawURL string) (int, []byte, string, error) {
+func (m *Manager) fetchURL(ctx context.Context, rawURL string) (int, []byte, string, string, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, fetchTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return 0, nil, "", err
+		return 0, nil, "", "", err
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", brand.UserAgent)
@@ -274,33 +363,109 @@ func (m *Manager) fetchURL(ctx context.Context, rawURL string) (int, []byte, str
 	}
 	resp, err := m.client.Do(req)
 	if err != nil {
-		return 0, nil, "", err
+		return 0, nil, "", "", err
 	}
 	defer resp.Body.Close()
+	// Refuse a redirect that downgrades an HTTPS manifest URL to plain HTTP.
+	if resp.Request != nil && resp.Request.URL != nil {
+		final := resp.Request.URL
+		if final.Scheme != "https" && !isLoopbackHost(final.Hostname()) {
+			return 0, nil, "", "", fmt.Errorf("bootstrap redirect to insecure URL %s", endpointpool.SanitizeText(final.String()))
+		}
+	}
 	if resp.StatusCode == http.StatusNotModified {
-		return resp.StatusCode, nil, resp.Header.Get("ETag"), nil
+		return resp.StatusCode, nil, resp.Header.Get("ETag"), "", nil
 	}
 	if resp.StatusCode != http.StatusOK {
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
-		return resp.StatusCode, nil, "", fmt.Errorf("HTTP %s: %s", resp.Status, endpointpool.SanitizeText(string(snippet)))
+		return resp.StatusCode, nil, "", "", fmt.Errorf("HTTP %s: %s", resp.Status, endpointpool.SanitizeText(string(snippet)))
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxManifestSize+1))
 	if err != nil {
-		return 0, nil, "", err
+		return 0, nil, "", "", err
 	}
 	if len(data) > maxManifestSize {
-		return 0, nil, "", fmt.Errorf("manifest exceeds %d bytes", maxManifestSize)
+		return 0, nil, "", "", fmt.Errorf("manifest exceeds %d bytes", maxManifestSize)
 	}
-	return resp.StatusCode, data, resp.Header.Get("ETag"), nil
+	return resp.StatusCode, data, resp.Header.Get("ETag"), resp.Header.Get(SignatureHeader), nil
 }
 
-func (m *Manager) applyManifest(body []byte, etag, sourceURL string) error {
+func decodeSignature(sig string) ([]byte, error) {
+	sig = strings.TrimSpace(sig)
+	if sig == "" {
+		return nil, errors.New("missing signature")
+	}
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+		if b, err := enc.DecodeString(sig); err == nil {
+			return b, nil
+		}
+	}
+	return nil, errors.New("signature is not valid base64")
+}
+
+func verifyManifestSignature(pub ed25519.PublicKey, body []byte, sig string) error {
+	raw, err := decodeSignature(sig)
+	if err != nil {
+		return err
+	}
+	if len(raw) != ed25519.SignatureSize {
+		return fmt.Errorf("signature must be %d bytes, got %d", ed25519.SignatureSize, len(raw))
+	}
+	if !ed25519.Verify(pub, body, raw) {
+		return errors.New("signature verification failed")
+	}
+	return nil
+}
+
+func clampInterval(d time.Duration) time.Duration {
+	if d < MinInterval {
+		return MinInterval
+	}
+	if d > MaxInterval {
+		return MaxInterval
+	}
+	return d
+}
+
+// intervalFromSeconds converts a manifest/cache interval in seconds to a
+// clamped duration without overflowing time.Duration for huge values. The
+// boolean reports whether clamping was applied.
+func intervalFromSeconds(seconds int) (time.Duration, bool) {
+	if seconds <= 0 {
+		return 0, false
+	}
+	if int64(seconds) > int64(MaxInterval/time.Second) {
+		return MaxInterval, true
+	}
+	d := time.Duration(seconds) * time.Second
+	clamped := clampInterval(d)
+	return clamped, clamped != d
+}
+
+func (m *Manager) applyManifest(body []byte, etag, signature, sourceURL string) error {
+	if m.pubKey != nil {
+		if err := verifyManifestSignature(m.pubKey, body, signature); err != nil {
+			return fmt.Errorf("manifest signature: %w", err)
+		}
+	} else if !m.warnedUnsigned {
+		m.warnedUnsigned = true
+		log.Printf("[bootstrap] warning: manifest signature not verified (set --bootstrap-pubkey to enforce)")
+	}
 	var mf manifest
 	if err := json.Unmarshal(body, &mf); err != nil {
 		return fmt.Errorf("parse manifest: %w", err)
 	}
 	if mf.Version < m.lastVer {
 		return fmt.Errorf("manifest version rollback: got %d, current %d", mf.Version, m.lastVer)
+	}
+	if mf.ExpiresAt != "" {
+		t, err := time.Parse(time.RFC3339, mf.ExpiresAt)
+		if err != nil {
+			return fmt.Errorf("invalid expires_at %q: %w", mf.ExpiresAt, err)
+		}
+		if !time.Now().Before(t) {
+			return fmt.Errorf("manifest expired at %s", mf.ExpiresAt)
+		}
 	}
 	rawEndpoints, err := parseManifestEndpoints(mf.Endpoints)
 	if err != nil {
@@ -322,9 +487,11 @@ func (m *Manager) applyManifest(body []byte, etag, sourceURL string) error {
 		seen[base] = struct{}{}
 		endpoints = append(endpoints, base)
 	}
-	if mf.ExpiresAt != "" {
-		if t, err := time.Parse(time.RFC3339, mf.ExpiresAt); err == nil && time.Now().After(t) {
-			log.Printf("[bootstrap] warning: manifest expired at %s; applying anyway as last-known config", mf.ExpiresAt)
+	if mf.IntervalSeconds > 0 {
+		next, clamped := intervalFromSeconds(mf.IntervalSeconds)
+		m.interval = next
+		if clamped {
+			log.Printf("[bootstrap] interval_seconds %d out of range; clamped to %s", mf.IntervalSeconds, m.interval)
 		}
 	}
 	endpointpool.Default().SetDynamic(endpoints)
@@ -340,6 +507,8 @@ func (m *Manager) applyManifest(body []byte, etag, sourceURL string) error {
 		Endpoints:       endpoints,
 		ETag:            m.etag,
 		FetchedAt:       time.Now().UTC().Format(time.RFC3339),
+		Body:            string(body),
+		Signature:       signature,
 	}); err != nil {
 		log.Printf("[bootstrap] warning: could not save cache: %v", err)
 	}
