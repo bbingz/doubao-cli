@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -105,5 +106,21 @@ func TestProbeReachability(t *testing.T) {
 	defer redirect.Close()
 	if err := p.probe(context.Background(), redirect.URL); err != nil {
 		t.Fatalf("probe redirecting HTTP relay should be healthy: %v", err)
+	}
+}
+
+func TestSanitizeErrorRedactsCredentials(t *testing.T) {
+	cases := []string{
+		`Post "https://panel.example.com/api/clients/v2/rpc?token=SECRET123": dial tcp: i/o timeout`,
+		`Get "http://user:pass@panel.example.com/api/clients/v2/rpc?token=SECRET123&x=1": refused`,
+	}
+	for _, raw := range cases {
+		got := SanitizeError(errors.New(raw))
+		if strings.Contains(got, "SECRET123") || strings.Contains(got, "user:pass") {
+			t.Fatalf("SanitizeError leaked credentials: %q", got)
+		}
+	}
+	if got := SanitizeError(errors.New("status code: 503,secret body token=SECRET123")); strings.Contains(got, "SECRET123") {
+		t.Fatalf("SanitizeError leaked response body: %q", got)
 	}
 }

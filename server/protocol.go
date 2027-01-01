@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/komari-monitor/komari-agent/internal/endpointpool"
 	v2 "github.com/komari-monitor/komari-agent/protocol/v2"
 )
 
@@ -18,7 +19,7 @@ func (e *httpStatusError) Error() string {
 		return ""
 	}
 	if e.Body != "" {
-		return fmt.Sprintf("status code: %d,%s", e.StatusCode, e.Body)
+		return fmt.Sprintf("status code: %d,%s", e.StatusCode, endpointpool.SanitizeText(e.Body))
 	}
 	if e.Status != "" {
 		return e.Status

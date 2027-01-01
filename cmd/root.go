@@ -168,9 +168,13 @@ func mergeRepeatedEndpointFlags(args []string) []string {
 		arg := args[i]
 		switch {
 		case arg == "-e" || arg == "--endpoint":
-			if i+1 < len(args) {
+			// Leave a missing value for Cobra to report instead of swallowing
+			// the next flag (e.g. `-e -t TOKEN`).
+			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
 				endpoints = append(endpoints, args[i+1])
 				i++
+			} else {
+				out = append(out, arg)
 			}
 		case strings.HasPrefix(arg, "--endpoint="):
 			endpoints = append(endpoints, strings.TrimPrefix(arg, "--endpoint="))

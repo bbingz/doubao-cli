@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -116,6 +117,9 @@ func normalizeEndpoint(raw string) (string, error) {
 	}
 	if u.Hostname() == "" {
 		return "", fmt.Errorf("endpoint %q has no host", raw)
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("endpoint must not contain userinfo credentials")
 	}
 	u.Scheme = scheme
 	u.Path = strings.TrimRight(u.Path, "/")
@@ -280,6 +284,38 @@ func (p *Pool) findLocked(base string) *entry {
 	return nil
 }
 
+var (
+	credentialQueryRE = regexp.MustCompile(`(?i)([?&](?:token|authorization|transfer_token|key|access_token)=)[^&\s"']+`)
+	urlUserInfoRE     = regexp.MustCompile(`(?i)(https?://)[^/@\s]+@`)
+)
+
+// SanitizeText removes credentials commonly carried in request URLs or
+// response snippets before they reach logs or endpoint diagnostics.
+func SanitizeText(text string) string {
+	text = credentialQueryRE.ReplaceAllString(text, "${1}<redacted>")
+	text = urlUserInfoRE.ReplaceAllString(text, "${1}<redacted>@")
+	if len(text) > 240 {
+		text = text[:240] + "..."
+	}
+	return text
+}
+
+// SanitizeError returns a log-safe error string (no URL query token/userinfo,
+// no full HTTP response body).
+func SanitizeError(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	if idx := strings.Index(msg, "status code:"); idx >= 0 {
+		rest := msg[idx+len("status code:"):]
+		if comma := strings.Index(rest, ","); comma >= 0 {
+			msg = msg[:idx] + "status code:" + rest[:comma]
+		}
+	}
+	return SanitizeText(msg)
+}
+
 func (p *Pool) MarkSuccess(base string, latency time.Duration) {
 	p.mu.Lock()
 	item := p.findLocked(base)
@@ -311,7 +347,7 @@ func (p *Pool) MarkFailure(base string, err error) {
 	item.failures++
 	item.lastCheck = time.Now()
 	if err != nil {
-		item.lastError = err.Error()
+		item.lastError = SanitizeError(err)
 	} else {
 		item.lastError = "request failed"
 	}

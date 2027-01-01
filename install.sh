@@ -367,7 +367,12 @@ fi
 # The built-in SSH channel is on by default but bound to loopback: publishing a
 # root shell before anyone has read its credential is a bad default. Pass
 # --install-ssh-listen 0.0.0.0:2222 (or attach a relay) to expose it.
-if [ "$install_no_ssh" != "true" ]; then
+if [ "$install_no_ssh" = "true" ]; then
+    case "$komari_args" in
+        *--ssh-listen*) ;;
+        *) komari_args="$komari_args --ssh-listen="; komari_args_quoted="$komari_args_quoted $(shell_quote --ssh-listen=)" ;;
+    esac
+else
     case "$komari_args" in
         *--ssh-listen*) ;;
         *) komari_args="$komari_args --ssh-listen $ssh_listen" ;;

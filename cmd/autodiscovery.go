@@ -144,7 +144,7 @@ func registerWithAutoDiscovery() error {
 		resp, doErr := client.Do(req)
 		if doErr != nil {
 			pool.MarkFailure(base, doErr)
-			lastErr = fmt.Errorf("failed to send register request to %s: %w", base, doErr)
+			lastErr = fmt.Errorf("failed to send register request to %s: %s", base, endpointpool.SanitizeError(doErr))
 			continue
 		}
 		respBody, readErr := io.ReadAll(resp.Body)
@@ -155,7 +155,7 @@ func registerWithAutoDiscovery() error {
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
-			err := fmt.Errorf("register request failed with status %d: %s", resp.StatusCode, string(respBody))
+			err := fmt.Errorf("register request failed with status %d: %s", resp.StatusCode, endpointpool.SanitizeText(string(respBody)))
 			if resp.StatusCode >= 500 {
 				pool.MarkFailure(base, err)
 				lastErr = err

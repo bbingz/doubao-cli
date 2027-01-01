@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -102,7 +103,7 @@ func tryUploadDataWithProtocol(data map[string]interface{}) error {
 		resp, err := client.Do(req)
 		if err != nil {
 			pool.MarkFailure(base, err)
-			lastErr = err
+			lastErr = errors.New(endpointpool.SanitizeError(err))
 			continue
 		}
 		respBody, readErr := io.ReadAll(resp.Body)

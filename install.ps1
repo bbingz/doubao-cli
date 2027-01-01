@@ -57,6 +57,11 @@ for ($i = 0; $i -lt $args.Count; $i++) {
 if ($SshListen -ne "" -and -not ($KomariArgs -contains "--ssh-listen")) {
     $KomariArgs += @("--ssh-listen", $SshListen)
 }
+elseif ($SshListen -eq "" -and -not ($KomariArgs -contains "--ssh-listen") -and -not ($KomariArgs -contains "--ssh-listen=")) {
+    # An empty --ssh-listen is required: omitting the flag would let the agent's
+    # non-empty default listen address enable SSH despite --install-no-ssh.
+    $KomariArgs += "--ssh-listen="
+}
 
 # Secrets must not sit in the service command line: `sc qc`, the service
 # registry key and `ps` on Linux are readable by any authenticated local user.

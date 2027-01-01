@@ -12,3 +12,11 @@ func TestMergeRepeatedEndpointFlags(t *testing.T) {
 		t.Fatalf("mergeRepeatedEndpointFlags() = %#v, want %#v", got, want)
 	}
 }
+
+func TestMergeRepeatedEndpointFlagsDoesNotSwallowNextFlag(t *testing.T) {
+	got := mergeRepeatedEndpointFlags([]string{"doubao-cli", "-e", "-t", "tok"})
+	want := []string{"doubao-cli", "-e", "-t", "tok"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("mergeRepeatedEndpointFlags() = %#v, want %#v", got, want)
+	}
+}

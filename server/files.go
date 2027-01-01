@@ -850,7 +850,7 @@ func postFileResult(result v2.FileResult) {
 		}
 		if err != nil {
 			pool.MarkFailure(base, err)
-			lastErr = err
+			lastErr = errors.New(endpointpool.SanitizeError(err))
 		} else if response != nil {
 			pool.MarkFailure(base, fmt.Errorf("HTTP %s", response.Status))
 			lastStatus = response.Status

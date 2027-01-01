@@ -108,7 +108,7 @@ func EstablishWebSocketConnection(onRestartRequired func()) {
 					if hs, ok := err.(*httpStatusError); !ok || hs.StatusCode >= 500 {
 						pool.MarkFailure(base, err)
 					}
-					log.Printf("Failed to connect to WebSocket via %s: %v", base, err)
+					log.Printf("Failed to connect to WebSocket via %s: %s", base, endpointpool.SanitizeError(err))
 					retry++
 					if retry <= flags.MaxRetries && attemptedInRound < pool.Len() {
 						continue
@@ -120,7 +120,7 @@ func EstablishWebSocketConnection(onRestartRequired func()) {
 					log.Println("Max retries reached.")
 					conn, err = runPostFallback("", interval, onRestartRequired)
 					if err != nil {
-						log.Println("POST fallback stopped:", err)
+						log.Println("POST fallback stopped:", endpointpool.SanitizeError(err))
 						return
 					}
 					log.Println("WebSocket recovered from POST fallback")
@@ -201,7 +201,7 @@ func runPostFallback(websocketEndpoint string, interval float64, onRestartRequir
 			ackIDs := snapshotV2AckEventIDs()
 			resp, err := postV2Request(v2.BuildReportRequest(reportID, monitoring.GenerateReport(), ackIDs))
 			if err != nil {
-				log.Println("Failed to POST v2 report:", err)
+				log.Println("Failed to POST v2 report:", endpointpool.SanitizeError(err))
 				continue
 			}
 			clearV2AckEventIDs(ackIDs)
@@ -226,7 +226,7 @@ func runPostFallback(websocketEndpoint string, interval float64, onRestartRequir
 			if hs, ok := err.(*httpStatusError); !ok || hs.StatusCode >= 500 {
 				pool.MarkFailure(base, err)
 			}
-			log.Printf("POST fallback WebSocket recovery failed via %s: %v", base, err)
+			log.Printf("POST fallback WebSocket recovery failed via %s: %s", base, endpointpool.SanitizeError(err))
 		}
 	}
 }
@@ -249,7 +249,7 @@ func runV2PullLoop(ctx context.Context, onRestartRequired func()) {
 			if ctx.Err() != nil {
 				return
 			}
-			log.Println("Failed to POST v2 pull:", err)
+			log.Println("Failed to POST v2 pull:", endpointpool.SanitizeError(err))
 			timer := time.NewTimer(time.Duration(minPositiveInterval(flags.ReconnectInterval)) * time.Second)
 			select {
 			case <-ctx.Done():
@@ -304,7 +304,7 @@ func postV2RequestContext(ctx context.Context, payload []byte) (*v2.Response, er
 				return nil, ctx.Err()
 			}
 			pool.MarkFailure(base, err)
-			lastErr = err
+			lastErr = fmt.Errorf("%s", endpointpool.SanitizeError(err))
 			continue
 		}
 		bytesBody, readErr := io.ReadAll(resp.Body)
@@ -650,10 +650,10 @@ func establishTerminalConnectionWithCwd(token, id, endpoint string, shellIntegra
 				return
 			}
 			if usePool && attemptedInRound < pool.Len() {
-				log.Printf("Failed to establish terminal connection via %s, trying next endpoint: %v", base, err)
+				log.Printf("Failed to establish terminal connection via %s, trying next endpoint: %s", base, endpointpool.SanitizeError(err))
 				continue
 			}
-			log.Printf("Failed to establish terminal connection via %s, retrying in 15s: %v", base, err)
+			log.Printf("Failed to establish terminal connection via %s, retrying in 15s: %s", base, endpointpool.SanitizeError(err))
 			wait := 15 * time.Second
 			if remaining := time.Until(deadline); remaining < wait {
 				wait = remaining
