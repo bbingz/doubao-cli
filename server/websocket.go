@@ -103,53 +103,15 @@ func EstablishWebSocketConnection(onRestartRequired func()) {
 		case <-dataTicker.C:
 			if conn == nil {
 				log.Println("Attempting to connect to WebSocket...")
-				pool := endpointpool.Default()
-				tried := make(map[string]bool)
-				attemptedInRound := 0
-				retry := 0
-				for retry <= flags.MaxRetries {
-					if retry > 0 {
-						log.Println("Retrying websocket connection, attempt:", retry)
-					}
-					base, ok := pool.PickExcluding(tried)
-					if !ok {
-						tried = make(map[string]bool)
-						attemptedInRound = 0
-						base, ok = pool.Pick()
-					}
-					if !ok {
-						err = fmt.Errorf("no endpoints configured")
-						break
-					}
-					tried[base] = true
-					attemptedInRound++
-					websocketEndpoint := buildWebSocketEndpointFor(base)
-					started := time.Now()
-					conn, err = connectWebSocket(websocketEndpoint)
-					if err == nil {
-						pool.MarkSuccess(base, time.Since(started))
-						currentBase = base
-						reconnectAttempts = 0
-						log.Printf("WebSocket connected using v2 protocol via %s", base)
-						done := make(chan struct{})
-						readDone = done
-						go handleWebSocketMessages(conn, done, onRestartRequired)
-						break
-					}
-					// Any HTTP status (including 4xx from a WAF challenge or a
-					// misrouted endpoint) means this endpoint is not usable for
-					// this node; fail over instead of pinning to it.
-					pool.MarkFailure(base, err)
-					log.Printf("Failed to connect to WebSocket via %s: %s", base, endpointpool.SanitizeError(err))
-					retry++
-					if retry <= flags.MaxRetries && attemptedInRound < pool.Len() {
-						continue
-					}
-					time.Sleep(reconnectDelay(flags.ReconnectInterval, reconnectAttempts))
-					reconnectAttempts++
-				}
-
-				if retry > flags.MaxRetries {
+				conn, base, exhausted := dialWebSocketFromPool(endpointpool.Default(), flags.MaxRetries, flags.ReconnectInterval, &reconnectAttempts)
+				if conn != nil {
+					currentBase = base
+					reconnectAttempts = 0
+					log.Printf("WebSocket connected using v2 protocol via %s", base)
+					done := make(chan struct{})
+					readDone = done
+					go handleWebSocketMessages(conn, done, onRestartRequired)
+				} else if exhausted {
 					log.Println("Max retries reached.")
 					var recoveredBase string
 					conn, recoveredBase, err = runPostFallback("", interval, onRestartRequired)
@@ -212,6 +174,55 @@ func EstablishWebSocketConnection(onRestartRequired func()) {
 			currentBase = ""
 		}
 	}
+}
+
+// dialWebSocketFromPool attempts to open a v2 WebSocket through the endpoint
+// pool. Each pass tries every endpoint at most once; failed endpoints are
+// marked unhealthy so later picks prefer healthy ones, and a successful dial
+// marks its endpoint healthy again. Between passes it sleeps with exponential
+// backoff driven by reconnectAttempts.
+//
+// exhausted is true only when the retry budget ran out, which is the caller's
+// signal to enter POST fallback mode. An empty pool returns exhausted=false.
+func dialWebSocketFromPool(pool *endpointpool.Pool, maxRetries int, reconnectInterval int, reconnectAttempts *int) (conn *ws.SafeConn, base string, exhausted bool) {
+	tried := make(map[string]bool)
+	attemptedInRound := 0
+	retry := 0
+	for retry <= maxRetries {
+		if retry > 0 {
+			log.Println("Retrying websocket connection, attempt:", retry)
+		}
+		base, ok := pool.PickExcluding(tried)
+		if !ok {
+			tried = make(map[string]bool)
+			attemptedInRound = 0
+			base, ok = pool.Pick()
+		}
+		if !ok {
+			return nil, "", false
+		}
+		tried[base] = true
+		attemptedInRound++
+		websocketEndpoint := buildWebSocketEndpointFor(base)
+		started := time.Now()
+		conn, err := connectWebSocket(websocketEndpoint)
+		if err == nil {
+			pool.MarkSuccess(base, time.Since(started))
+			return conn, base, false
+		}
+		// Any HTTP status (including 4xx from a WAF challenge or a
+		// misrouted endpoint) means this endpoint is not usable for
+		// this node; fail over instead of pinning to it.
+		pool.MarkFailure(base, err)
+		log.Printf("Failed to connect to WebSocket via %s: %s", base, endpointpool.SanitizeError(err))
+		retry++
+		if retry <= maxRetries && attemptedInRound < pool.Len() {
+			continue
+		}
+		time.Sleep(reconnectDelay(minPositiveInterval(reconnectInterval), *reconnectAttempts))
+		*reconnectAttempts++
+	}
+	return nil, "", true
 }
 
 func buildWebSocketEndpointFor(base string) string {
