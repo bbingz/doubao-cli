@@ -80,7 +80,10 @@ func TestAllUnhealthyFallsBackAndExclusion(t *testing.T) {
 }
 
 func TestProbeReachability(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"success","message":"","data":{"version":"v1.7.11","hash":"abc"}}`))
+	}))
 	defer srv.Close()
 	p, err := New(srv.URL)
 	if err != nil {
@@ -116,6 +119,47 @@ func TestProbeReachability(t *testing.T) {
 			t.Fatalf("probe %d server succeeded, want unhealthy", status)
 		}
 		rejected.Close()
+	}
+}
+
+func TestProbeRejectsWrongHostFallback200(t *testing.T) {
+	fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`<!doctype html><html><body>SPA fallback</body></html>`))
+	}))
+	defer fallback.Close()
+
+	p, err := New(fallback.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.probe(context.Background(), fallback.URL); err == nil {
+		t.Fatal("probe accepted a 200 SPA fallback as a healthy panel endpoint")
+	}
+}
+
+func TestProbeRejectsUnexpectedJSONPayload(t *testing.T) {
+	cases := []string{
+		`{"status":"error","message":"not a panel"}`,
+		`{"status":"success","message":"","data":{"hash":"abc"}}`,
+		`{"status":"success","message":"","data":{"version":""}}`,
+	}
+	for _, body := range cases {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(body))
+		}))
+		p, err := New(srv.URL)
+		if err != nil {
+			srv.Close()
+			t.Fatal(err)
+		}
+		if err := p.probe(context.Background(), srv.URL); err == nil {
+			srv.Close()
+			t.Fatalf("probe accepted unexpected payload %q", body)
+		}
+		srv.Close()
 	}
 }
 

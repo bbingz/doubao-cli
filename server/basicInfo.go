@@ -20,6 +20,8 @@ import (
 
 var flags = pkg_flags.GlobalConfig
 
+const basicInfoAttemptTimeout = 5 * time.Second
+
 func DoUploadBasicInfoWorks() {
 	ticker := time.NewTicker(time.Duration(minPositiveInterval(flags.InfoReportInterval)) * time.Minute)
 	for range ticker.C {
@@ -79,7 +81,7 @@ func tryUploadDataWithProtocol(data map[string]interface{}) error {
 		}
 	}
 
-	client := dnsresolver.GetHTTPClientWithPreference(30*time.Second, flags.PreferIPVersion)
+	client := dnsresolver.GetHTTPClientWithPreference(basicInfoAttemptTimeout, flags.PreferIPVersion)
 	pool := endpointpool.Default()
 	tried := make(map[string]bool)
 	var lastErr error

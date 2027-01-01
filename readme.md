@@ -22,7 +22,7 @@ agent 参数可以通过命令行参数、环境变量或 JSON 配置文件传�
 ./doubao-cli -e https://panel.example.com,https://1.2.3.4,http://5.6.7.8:80 --token "your-token"
 ```
 
-Agent 会对健康端点做 HTTP 请求轮询、WebSocket 断线重连时轮换端点；连接失败、4xx（WAF/鉴权/错路由）或 5xx 会立即标记该端点不可用并切换下一个，后台每 15 秒请求 `/api/version` 探测（不跟随重定向；4xx/5xx 视为不可用，3xx 视为可达），恢复后自动重新纳入。WebSocket 每 30 秒 Ping 并带 75 秒读超时/Pong 续期，半开连接会自动断开重连；重连采用指数退避 + ±25% 抖动（上限 5 分钟）；POST fallback 拉取成功后至少间隔 1 秒，避免忙循环。裸域名/IP 未写 scheme 时默认 `https://`。
+Agent 会对健康端点做 HTTP 请求轮询、WebSocket 断线重连时轮换端点；连接失败、4xx（WAF/鉴权/错路由）或 5xx 会立即标记该端点不可用并切换下一个，后台每 15 秒请求 `/api/version` 探测（不跟随重定向；要求 HTTP 200 且返回 panel JSON `status=success` 与非空 `data.version`，响应体上限 64KiB；错误 Host/SPA 回退的 200 视为不可用；4xx/5xx 不可用，3xx 视为可达以兼容 80 中继），恢复后自动重新纳入。basic-info 上传单端点超时 5 秒，黑洞主端点可快速切换。WebSocket 每 30 秒 Ping 并带 75 秒读超时/Pong 续期，半开连接会自动断开重连；重连采用指数退避 + ±25% 抖动（上限 5 分钟）；POST fallback 拉取成功后至少间隔 1 秒，避免忙循环。裸域名/IP 未写 scheme 时默认 `https://`。
 
 ### 定期拉取回联地址（bootstrap / OTA-lite）
 

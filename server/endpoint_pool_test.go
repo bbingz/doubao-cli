@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func okRPCResponse(w http.ResponseWriter, r *http.Request) {
@@ -62,5 +63,40 @@ func TestPostV2RPCRoundRobinsAcrossHealthyEndpoints(t *testing.T) {
 	}
 	if hitsA.Load() != 1 || hitsB.Load() != 1 {
 		t.Fatalf("hits A=%d B=%d, want 1/1 (round-robin)", hitsA.Load(), hitsB.Load())
+	}
+}
+
+func TestBasicInfoFailsOverFromHangingEndpoint(t *testing.T) {
+	var badHits, goodHits atomic.Int32
+	done := make(chan struct{})
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		badHits.Add(1)
+		select {
+		case <-r.Context().Done():
+		case <-done:
+		}
+	}))
+	defer bad.Close()
+	defer close(done)
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		goodHits.Add(1)
+		okRPCResponse(w, r)
+	}))
+	defer good.Close()
+
+	oldEndpoint, oldToken := flags.Endpoint, flags.Token
+	flags.Endpoint, flags.Token = bad.URL+","+good.URL, "test-token"
+	defer func() { flags.Endpoint, flags.Token = oldEndpoint, oldToken }()
+
+	started := time.Now()
+	if err := tryUploadData(map[string]interface{}{"version": "test"}); err != nil {
+		t.Fatalf("tryUploadData: %v", err)
+	}
+	elapsed := time.Since(started)
+	if badHits.Load() != 1 || goodHits.Load() != 1 {
+		t.Fatalf("hits bad=%d good=%d, want 1/1", badHits.Load(), goodHits.Load())
+	}
+	if elapsed > basicInfoAttemptTimeout+3*time.Second {
+		t.Fatalf("failover took %s, want bounded near %s", elapsed, basicInfoAttemptTimeout)
 	}
 }

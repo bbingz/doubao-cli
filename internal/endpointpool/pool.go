@@ -5,6 +5,7 @@ package endpointpool
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -22,6 +23,7 @@ import (
 const (
 	DefaultProbeInterval = 15 * time.Second
 	DefaultProbeTimeout  = 5 * time.Second
+	maxProbeBody         = 64 * 1024
 )
 
 type entry struct {
@@ -210,6 +212,7 @@ func (p *Pool) probe(ctx context.Context, base string) error {
 	//   - HTTP:80 relay (only /api/clients* proxied) -> 301 to HTTPS, still reachable
 	//   - Cloudflare-proxied origin down -> CF returns 5xx, mark unhealthy
 	//   - 4xx (WAF challenge, auth failure, missing route) is not usable either
+	//   - wrong-host / SPA fallback 200 is not a usable panel endpoint
 	probeCtx, cancel := context.WithTimeout(ctx, p.probeTimeout)
 	defer cancel()
 	baseClient := dnsresolver.GetHTTPClientWithPreference(p.probeTimeout, pkg_flags.GlobalConfig.PreferIPVersion)
@@ -228,10 +231,38 @@ func (p *Pool) probe(ctx context.Context, base string) error {
 	if err != nil {
 		return err
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
-	_ = resp.Body.Close()
+	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
+		_, _ = io.Copy(io.Discard, resp.Body)
 		return fmt.Errorf("HTTP %s", resp.Status)
+	}
+	// Keep the HTTP:80 relay case working: it redirects /api/version to HTTPS.
+	if resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return fmt.Errorf("unexpected probe status %s", resp.Status)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxProbeBody+1))
+	if err != nil {
+		return fmt.Errorf("read probe response: %w", err)
+	}
+	if len(body) > maxProbeBody {
+		return fmt.Errorf("probe response exceeds %d bytes", maxProbeBody)
+	}
+	var payload struct {
+		Status string `json:"status"`
+		Data   struct {
+			Version string `json:"version"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return fmt.Errorf("probe returned non-JSON response")
+	}
+	if payload.Status != "success" || payload.Data.Version == "" {
+		return fmt.Errorf("probe returned unexpected payload")
 	}
 	return nil
 }

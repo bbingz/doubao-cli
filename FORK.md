@@ -120,11 +120,16 @@ doubao-cli -e https://panel.example.com,https://1.2.3.4
   the same request is retried on the next endpoint; all endpoints unhealthy
   falls back to trying them all.
 * A background HTTP `/api/version` probe (5s timeout, every 15s, redirects not
-  followed) checks reachability and restores endpoints automatically; HTTP 4xx
-  (WAF challenge, auth failure, missing route) and 5xx (including Cloudflare
-  520-526 when the origin is down) mark unhealthy, while the port-80
-  `/api/clients*` relay's 301 redirect counts as reachable. Domains still benefit from `dnsresolver`'s per-family Happy
+  followed) checks reachability and restores endpoints automatically. It only
+  accepts HTTP 200 whose JSON body has `status="success"` and a non-empty
+  `data.version` (body capped at 64KiB), so a wrong-host or SPA-fallback 200
+  marks the endpoint unhealthy. HTTP 4xx (WAF challenge, auth failure, missing
+  route) and 5xx (including Cloudflare 520-526 when the origin is down) mark
+  unhealthy, while the port-80 `/api/clients*` relay's 301 redirect counts as
+  reachable. Domains still benefit from `dnsresolver`'s per-family Happy
   Eyeballs across their A/AAAA records.
+* Basic-info upload uses a 5s per-endpoint timeout (`basicInfoAttemptTimeout`)
+  so a blackholed primary endpoint fails over to the next one quickly.
 * The installer config parsers merge repeated `-e/--endpoint` values into the
   comma-separated `endpoint` field in `config.json`.
 
