@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +27,15 @@ const (
 	DefaultProbeInterval = 15 * time.Second
 	DefaultProbeTimeout  = 5 * time.Second
 	maxProbeBody         = 64 * 1024
+
+	// latencyWindow is how many recent probe durations are kept per endpoint.
+	// The median of 5 only moves once 3 of them agree, so one slow probe (cold
+	// connection, retransmit) never changes the selection.
+	latencyWindow = 5
+	// An endpoint joins the preferred tier within best+max(best/2, tierEnterSlack)
+	// and leaves it beyond best+max(best, tierExitSlack).
+	tierEnterSlack = 30 * time.Millisecond
+	tierExitSlack  = 60 * time.Millisecond
 )
 
 type entry struct {
@@ -36,6 +46,20 @@ type entry struct {
 	lastError string
 	lastCheck time.Time
 	latency   time.Duration
+
+	samples   []time.Duration // recent probe durations, oldest first
+	preferred bool            // in the low-latency tier; implies healthy
+}
+
+// score is the lower median of the probe window. ok is false when the endpoint
+// has not been measured since it was added or last failed.
+func (e *entry) score() (d time.Duration, ok bool) {
+	if len(e.samples) == 0 {
+		return 0, false
+	}
+	sorted := slices.Clone(e.samples)
+	slices.Sort(sorted)
+	return sorted[(len(sorted)-1)/2], true
 }
 
 // Entry is a read-only snapshot of one endpoint's state.
@@ -46,6 +70,9 @@ type Entry struct {
 	LastError string
 	LastCheck time.Time
 	Latency   time.Duration
+	Score     time.Duration
+	Samples   int
+	Preferred bool
 }
 
 type Pool struct {
@@ -86,7 +113,7 @@ func New(raw string) (*Pool, error) {
 			continue
 		}
 		seen[normalized] = struct{}{}
-		p.items = append(p.items, &entry{base: normalized, static: true, healthy: true})
+		p.items = append(p.items, &entry{base: normalized, static: true, healthy: true, preferred: true})
 	}
 	if len(p.items) == 0 {
 		return nil, fmt.Errorf("no endpoints configured")
@@ -361,10 +388,14 @@ func (p *Pool) probeAll(ctx context.Context) {
 				p.MarkFailure(base, err)
 				return
 			}
-			p.MarkSuccess(base, time.Since(started))
+			p.markProbeSuccess(base, time.Since(started))
 		}(base)
 	}
 	wg.Wait()
+	p.mu.Lock()
+	tier := p.retierLocked()
+	p.mu.Unlock()
+	logTier(tier)
 }
 
 func (p *Pool) probe(ctx context.Context, base string) error {
@@ -512,8 +543,10 @@ func (p *Pool) SetDynamic(bases []string) {
 	}
 	p.items = items
 	p.next = 0
+	tier := p.retierLocked()
 	p.mu.Unlock()
 	log.Printf("[bootstrap] endpoint pool updated: %d static, %d dynamic (was %d dynamic)", len(static), len(items)-len(static), oldCount)
+	logTier(tier)
 }
 
 func (p *Pool) Len() int {
@@ -522,36 +555,117 @@ func (p *Pool) Len() int {
 	return len(p.items)
 }
 
-// Pick returns the next healthy endpoint in round-robin order, or the next
-// endpoint overall when every endpoint is currently marked unhealthy.
+// Pick returns the next endpoint in the preferred low-latency tier (round-robin
+// inside the tier), falling back to standby healthy endpoints by latency and
+// finally to unhealthy endpoints when nothing else is available.
 func (p *Pool) Pick() (string, bool) {
 	return p.PickExcluding(nil)
 }
 
-// PickExcluding returns the next endpoint not present in tried, preferring
-// healthy entries. Callers mark failures so subsequent retries move on.
+// PickExcluding returns an endpoint not present in tried:
+//  1. round-robin over the preferred tier;
+//  2. then the remaining healthy endpoints, lowest latency first, unmeasured last;
+//  3. then round-robin over whatever is left (unhealthy), as a last resort.
+//
+// Callers mark failures so subsequent retries move on.
 func (p *Pool) PickExcluding(tried map[string]bool) (string, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	n := len(p.items)
-	if n == 0 {
-		return "", false
+	if item := p.rotateLocked(tried, true); item != nil {
+		return item.base, true
 	}
-	for pass := 0; pass < 2; pass++ {
-		for i := 0; i < n; i++ {
-			idx := (p.next + i) % n
-			item := p.items[idx]
-			if tried != nil && tried[item.base] {
-				continue
-			}
-			if pass == 0 && !item.healthy {
-				continue
-			}
-			p.next = (idx + 1) % n
-			return item.base, true
+	var standby *entry
+	for _, item := range p.items {
+		if item.healthy && !tried[item.base] && (standby == nil || fasterThan(item, standby)) {
+			standby = item
 		}
 	}
+	if standby != nil {
+		return standby.base, true
+	}
+	if item := p.rotateLocked(tried, false); item != nil {
+		return item.base, true
+	}
 	return "", false
+}
+
+// rotateLocked advances the round-robin cursor to the next untried endpoint.
+func (p *Pool) rotateLocked(tried map[string]bool, preferredOnly bool) *entry {
+	n := len(p.items)
+	for i := 0; i < n; i++ {
+		idx := (p.next + i) % n
+		item := p.items[idx]
+		if tried[item.base] || (preferredOnly && !item.preferred) {
+			continue
+		}
+		p.next = (idx + 1) % n
+		return item
+	}
+	return nil
+}
+
+// fasterThan orders measured endpoints by score and puts unmeasured ones last.
+func fasterThan(a, b *entry) bool {
+	sa, oka := a.score()
+	sb, okb := b.score()
+	if oka != okb {
+		return oka
+	}
+	return sa < sb
+}
+
+// retierLocked recomputes the preferred tier. With no measurements every
+// healthy endpoint is preferred, which is plain round-robin. It returns a log
+// line when membership changed, to be emitted after the lock is released.
+func (p *Pool) retierLocked() string {
+	var best time.Duration
+	measured := false
+	for _, item := range p.items {
+		if s, ok := item.score(); item.healthy && ok && (!measured || s < best) {
+			best, measured = s, true
+		}
+	}
+	changed := false
+	for _, item := range p.items {
+		want := item.healthy
+		if want && measured {
+			limit := best + max(best/2, tierEnterSlack)
+			if item.preferred {
+				limit = best + max(best, tierExitSlack)
+			}
+			s, ok := item.score()
+			want = ok && s <= limit
+		}
+		if want != item.preferred {
+			item.preferred = want
+			changed = true
+		}
+	}
+	if !changed || !measured {
+		return ""
+	}
+	var preferred, standby []string
+	for _, item := range p.items {
+		if !item.healthy {
+			continue
+		}
+		label := item.base + "(unmeasured)"
+		if s, ok := item.score(); ok {
+			label = fmt.Sprintf("%s(%s)", item.base, s.Round(time.Millisecond))
+		}
+		if item.preferred {
+			preferred = append(preferred, label)
+		} else {
+			standby = append(standby, label)
+		}
+	}
+	return fmt.Sprintf("[endpoint] preferred=%v standby=%v", preferred, standby)
+}
+
+func logTier(line string) {
+	if line != "" {
+		log.Print(line)
+	}
 }
 
 func (p *Pool) findLocked(base string) *entry {
@@ -595,7 +709,19 @@ func SanitizeError(err error) string {
 	return SanitizeText(msg)
 }
 
+// MarkSuccess records a successful real request. Its duration is diagnostic
+// only: it includes long-poll waits and file transfer time, so it must not
+// influence latency-based selection.
 func (p *Pool) MarkSuccess(base string, latency time.Duration) {
+	p.markSuccess(base, latency, false)
+}
+
+// markProbeSuccess records a successful health probe and its latency sample.
+func (p *Pool) markProbeSuccess(base string, latency time.Duration) {
+	p.markSuccess(base, latency, true)
+}
+
+func (p *Pool) markSuccess(base string, latency time.Duration, probe bool) {
 	p.mu.Lock()
 	item := p.findLocked(base)
 	if item == nil {
@@ -608,10 +734,22 @@ func (p *Pool) MarkSuccess(base string, latency time.Duration) {
 	item.lastError = ""
 	item.lastCheck = time.Now()
 	item.latency = latency
+	if probe {
+		if len(item.samples) == latencyWindow {
+			item.samples = slices.Delete(item.samples, 0, 1)
+		}
+		item.samples = append(item.samples, latency)
+	}
+	// Eligibility changes apply at once; latency drift waits for the round end.
+	tier := ""
+	if !wasHealthy || (probe && len(item.samples) == 1) {
+		tier = p.retierLocked()
+	}
 	p.mu.Unlock()
 	if !wasHealthy {
 		log.Printf("[endpoint] %s is healthy again", base)
 	}
+	logTier(tier)
 }
 
 func (p *Pool) MarkFailure(base string, err error) {
@@ -624,6 +762,7 @@ func (p *Pool) MarkFailure(base string, err error) {
 	wasHealthy := item.healthy
 	item.healthy = false
 	item.failures++
+	item.samples = nil
 	item.lastCheck = time.Now()
 	if err != nil {
 		item.lastError = SanitizeError(err)
@@ -631,10 +770,12 @@ func (p *Pool) MarkFailure(base string, err error) {
 		item.lastError = "request failed"
 	}
 	lastErr := item.lastError
+	tier := p.retierLocked()
 	p.mu.Unlock()
 	if wasHealthy {
 		log.Printf("[endpoint] %s marked unhealthy: %s", base, lastErr)
 	}
+	logTier(tier)
 }
 
 // Snapshot returns a copy of endpoint states for diagnostics/tests.
@@ -643,6 +784,7 @@ func (p *Pool) Snapshot() []Entry {
 	defer p.mu.Unlock()
 	out := make([]Entry, 0, len(p.items))
 	for _, item := range p.items {
+		score, _ := item.score()
 		out = append(out, Entry{
 			Base:      item.base,
 			Healthy:   item.healthy,
@@ -650,6 +792,9 @@ func (p *Pool) Snapshot() []Entry {
 			LastError: item.lastError,
 			LastCheck: item.lastCheck,
 			Latency:   item.latency,
+			Score:     score,
+			Samples:   len(item.samples),
+			Preferred: item.preferred,
 		})
 	}
 	return out

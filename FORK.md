@@ -132,6 +132,17 @@ doubao-cli -e https://panel.example.com,https://1.2.3.4
   so a blackholed primary endpoint fails over to the next one quickly.
 * The installer config parsers merge repeated `-e/--endpoint` values into the
   comma-separated `endpoint` field in `config.json`.
+* Latency-aware selection: each endpoint's score is the lower median of its
+  last 5 `/api/version` probe durations (`entry.samples`, window 5). Healthy
+  endpoints within `best + max(best/2, 30ms)` form the preferred tier and are
+  round-robined; remaining healthy endpoints are standby, ordered by score with
+  unmeasured last, and unhealthy endpoints are the final fallback. A tier
+  member leaves when its score exceeds `best + max(best, 60ms)`; any failure
+  clears its samples and retiers immediately; latency drift retiers at the end
+  of each probe round. Request durations (`MarkSuccess`) are diagnostic only.
+  With no measurements the behaviour is the previous round-robin. Established
+  WebSockets are not closed on ranking changes; selection happens on dial and
+  reconnect.
 * Endpoint URLs accept optional `?host=<name>&sni=<name>` overrides for
   reaching the panel through layer-4 relays (realm / iptables DNAT) whose TCP
   address differs from the panel identity: HTTP requests send `Host: <host>`

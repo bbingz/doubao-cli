@@ -22,7 +22,9 @@ agent 参数可以通过命令行参数、环境变量或 JSON 配置文件传�
 ./doubao-cli -e https://panel.example.com,https://1.2.3.4,http://5.6.7.8:80 --token "your-token"
 ```
 
-Agent 会对健康端点做 HTTP 请求轮询、WebSocket 断线重连时轮换端点；连接失败、4xx（WAF/鉴权/错路由）或 5xx 会立即标记该端点不可用并切换下一个，后台每 15 秒请求 `/api/version` 探测（不跟随重定向；要求 HTTP 200 且返回 panel JSON `status=success` 与非空 `data.version`，响应体上限 64KiB；错误 Host/SPA 回退的 200 视为不可用；4xx/5xx 不可用，3xx 视为可达以兼容 80 中继），恢复后自动重新纳入。basic-info 上传单端点超时 5 秒，黑洞主端点可快速切换。WebSocket 每 30 秒 Ping 并带 75 秒读超时/Pong 续期，半开连接会自动断开重连；重连采用指数退避 + ±25% 抖动（上限 5 分钟）；POST fallback 拉取成功后至少间隔 1 秒，避免忙循环。裸域名/IP 未写 scheme 时默认 `https://`。
+Agent 会在优先层内对健康端点做 HTTP 请求轮询、WebSocket 断线重连时轮换端点；连接失败、4xx（WAF/鉴权/错路由）或 5xx 会立即标记该端点不可用并切换下一个，后台每 15 秒请求 `/api/version` 探测（不跟随重定向；要求 HTTP 200 且返回 panel JSON `status=success` 与非空 `data.version`，响应体上限 64KiB；错误 Host/SPA 回退的 200 视为不可用；4xx/5xx 不可用，3xx 视为可达以兼容 80 中继），恢复后自动重新纳入。basic-info 上传单端点超时 5 秒，黑洞主端点可快速切换。WebSocket 每 30 秒 Ping 并带 75 秒读超时/Pong 续期，半开连接会自动断开重连；重连采用指数退避 + ±25% 抖动（上限 5 分钟）；POST fallback 拉取成功后至少间隔 1 秒，避免忙循环。裸域名/IP 未写 scheme 时默认 `https://`。
+
+延迟选路：每个端点保留最近 5 次 `/api/version` 探测耗时并取中位数作为评分（真实请求耗时含长轮询/文件传输，只作诊断，不参与选路）；评分在 `best + max(best/2, 30ms)` 以内的健康端点组成优先层，请求在层内轮询；其余健康端点按评分从低到高备用，优先层都试过才使用；已在优先层的端点需超过 `best + max(best, 60ms)` 才退出（迟滞防抖）。没有探测数据时行为与轮询一致；失败立即移出优先层并清空样本。WebSocket 每次拨号（含断线重连）按此规则选路；已建立的连接不会因延迟排名变化而被主动断开。
 
 ### 经四层中转（realm / iptables DNAT）回连面板
 
