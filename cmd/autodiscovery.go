@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/komari-monitor/komari-agent/dnsresolver"
 	"github.com/komari-monitor/komari-agent/internal/endpointpool"
 	"github.com/komari-monitor/komari-agent/internal/securefile"
 	"github.com/komari-monitor/komari-agent/utils"
@@ -115,7 +114,6 @@ func registerWithAutoDiscovery() error {
 		return fmt.Errorf("failed to marshal register request: %v", err)
 	}
 
-	client := dnsresolver.GetHTTPClientWithPreference(30*time.Second, flags.PreferIPVersion)
 	pool := endpointpool.Default()
 	tried := make(map[string]bool)
 	var lastErr error
@@ -125,10 +123,11 @@ func registerWithAutoDiscovery() error {
 			break
 		}
 		tried[base] = true
-		endpoint, convErr := utils.ConvertIDNToASCII(strings.TrimSuffix(base, "/"))
+		ep := endpointpool.Resolve(base)
+		endpoint, convErr := utils.ConvertIDNToASCII(strings.TrimSuffix(ep.URL, "/"))
 		if convErr != nil {
 			log.Printf("Warning: Failed to convert IDN to ASCII for %s: %v", base, convErr)
-			endpoint = strings.TrimSuffix(base, "/")
+			endpoint = strings.TrimSuffix(ep.URL, "/")
 		}
 		registerURL := fmt.Sprintf("%s/api/clients/register?name=%s", endpoint, url.QueryEscape(hostname))
 
@@ -137,11 +136,14 @@ func registerWithAutoDiscovery() error {
 			lastErr = fmt.Errorf("failed to create register request: %w", reqErr)
 			continue
 		}
+		if ep.Host != "" {
+			req.Host = ep.Host
+		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", flags.AutoDiscoveryKey))
 
 		started := time.Now()
-		resp, doErr := client.Do(req)
+		resp, doErr := ep.HTTPClient(30*time.Second, flags.PreferIPVersion, true).Do(req)
 		if doErr != nil {
 			pool.MarkFailure(base, doErr)
 			lastErr = fmt.Errorf("failed to send register request to %s: %s", base, endpointpool.SanitizeError(doErr))

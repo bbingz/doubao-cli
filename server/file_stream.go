@@ -68,11 +68,12 @@ func buildFileTransferURLExcluding(args map[string]interface{}, tried map[string
 	if id == "" || token == "" {
 		return "", "", errors.New("transfer_id and transfer_token are required")
 	}
-	baseURL, ok := endpointpool.Default().PickExcluding(tried)
+	baseKey, ok := endpointpool.Default().PickExcluding(tried)
 	if !ok {
 		return "", "", errors.New("no agent endpoints available")
 	}
-	base, err := url.Parse(baseURL)
+	ep := endpointpool.Resolve(baseKey)
+	base, err := url.Parse(ep.URL)
 	if err != nil || base.Scheme == "" || base.Host == "" {
 		return "", "", errors.New("invalid agent endpoint")
 	}
@@ -82,7 +83,7 @@ func buildFileTransferURLExcluding(args map[string]interface{}, tried map[string
 	query.Set("token", pkg_flags.GlobalConfig.Token)
 	query.Set("transfer_token", token)
 	base.RawQuery = query.Encode()
-	return base.String(), baseURL, nil
+	return base.String(), baseKey, nil
 }
 
 func fileStreamHTTPClient() *http.Client {
@@ -144,6 +145,10 @@ func sendDownloadStream(args map[string]interface{}) (json.RawMessage, error) {
 			lastErr = fmt.Errorf("download_stream: create HTTP request: %w", err)
 			continue
 		}
+		ep := endpointpool.Resolve(base)
+		if ep.Host != "" {
+			request.Host = ep.Host
+		}
 		request.ContentLength = length
 		request.Header.Set("Content-Type", "application/octet-stream")
 		request.Header.Set("Accept", "application/json")
@@ -157,7 +162,7 @@ func sendDownloadStream(args map[string]interface{}) (json.RawMessage, error) {
 		}
 
 		started := time.Now()
-		response, err := fileStreamHTTPClient().Do(request)
+		response, err := ep.HTTPClient(fileStreamHTTPTimeout, pkg_flags.GlobalConfig.PreferIPVersion, false).Do(request)
 		if err != nil {
 			if streamContext.Err() != nil {
 				return nil, fmt.Errorf("download_stream: HTTP request: %w", streamContext.Err())
@@ -227,6 +232,10 @@ func receiveUploadStream(args map[string]interface{}) (json.RawMessage, error) {
 			lastErr = fmt.Errorf("upload_stream: HTTP request: %w", err)
 			continue
 		}
+		ep := endpointpool.Resolve(base)
+		if ep.Host != "" {
+			request.Host = ep.Host
+		}
 		request.ContentLength = 0
 		request.Header.Set("Accept", "application/octet-stream")
 		request.Header.Set("Accept-Encoding", "identity")
@@ -236,7 +245,7 @@ func receiveUploadStream(args map[string]interface{}) (json.RawMessage, error) {
 		request.Header.Set("X-Komari-Transfer-Length", fmt.Sprintf("%d", spec.Expected))
 
 		started := time.Now()
-		response, err := fileStreamHTTPClient().Do(request)
+		response, err := ep.HTTPClient(fileStreamHTTPTimeout, pkg_flags.GlobalConfig.PreferIPVersion, false).Do(request)
 		if err != nil {
 			if streamContext.Err() != nil {
 				return nil, fmt.Errorf("upload_stream: HTTP request: %w", streamContext.Err())

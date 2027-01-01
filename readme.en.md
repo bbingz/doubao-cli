@@ -24,6 +24,19 @@ Multiple endpoints (domains and IPs can be mixed; comma-separated or repeated `-
 
 HTTP requests round-robin across healthy endpoints; WebSocket reconnects rotate endpoints; connect failures, 4xx (WAF/auth/misroute) and 5xx immediately mark an endpoint unhealthy and fail over to the next. A background HTTP `/api/version` probe runs every 15s (redirects not followed; it requires HTTP 200 with panel JSON `status=success` and a non-empty `data.version`, body capped at 64KiB, so a wrong-host/SPA-fallback 200 marks unhealthy; 4xx/5xx marks unhealthy, 3xx counts as reachable for the port-80 relay) and restores recovered endpoints automatically. Basic-info upload uses a 5s per-endpoint timeout so a blackholed primary fails over quickly. The WebSocket pings every 30s with a 75s read deadline refreshed by pongs so half-open connections are detected and reconnected; reconnects use exponential backoff with +/-25% jitter (capped at 5 minutes); the POST fallback pull loop waits at least 1s after a successful pull so it cannot busy-spin. A bare host/IP without a scheme defaults to `https://`.
 
+### Reaching the panel through layer-4 relays (realm / iptables DNAT)
+
+When nodes cannot reach the panel directly and connect through VPSes that only forward TCP, add `host` / `sni` overrides to the endpoint URL:
+
+```bash
+./doubao-cli -e "https://198.51.100.10:443?host=panel.example.com&sni=panel.example.com,https://198.51.100.11:443?host=panel.example.com&sni=panel.example.com,https://panel.example.com" --token "your-token"
+```
+
+- `host`: HTTP `Host` header override; `sni`: TLS certificate verification name (also sent as SNI for DNS names; for an IP literal Go omits SNI and only verifies against it). With only `host` set, `sni` defaults to the host without port. Both must match the name on the panel certificate (domain or IP).
+- The TCP connection still goes to the relay VPS in the URL, while TLS verification and HTTP Host use the panel identity; the relay only forwards ciphertext and needs no certificate, no panel change and no `AGENT_IGNORE_UNSAFE_CERT`.
+- Endpoints without parameters behave exactly as before; `host` / `sni` cannot be combined with other query parameters.
+- Each relay VPS only needs to DNAT TCP 443 (or the chosen port) to the panel's 443 (e.g. `iptables -t nat -A PREROUTING -p tcp --dport 443 -j DNAT --to-destination <PANEL_IP>:443` plus `MASQUERADE`, or the realm equivalent).
+
 ### Periodic endpoint manifest (bootstrap / OTA-lite)
 
 The agent can fetch a JSON endpoint list periodically (default 12h; supports `8h`, `12h`, `24h`, or any Go duration) and merge it into the endpoint pool:

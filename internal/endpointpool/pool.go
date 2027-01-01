@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -102,35 +104,194 @@ func splitEndpointList(raw string) []string {
 	})
 }
 
-// Normalize validates and canonicalizes one endpoint URL.
-func Normalize(raw string) (string, error) {
+// Endpoint is a parsed endpoint: a clean base URL plus optional HTTP Host and
+// TLS ServerName overrides. The overrides are used when the TCP destination is
+// a layer-4 relay VPS that forwards to the real panel, so the TLS identity and
+// HTTP Host stay the panel's while the connection lands on the relay.
+type Endpoint struct {
+	URL  string // clean base URL, e.g. https://203.0.113.10:443
+	Host string // optional HTTP Host header override
+	SNI  string // optional TLS ServerName (SNI / verification name) override
+}
+
+// Key returns the canonical endpoint string stored in the pool: the clean URL
+// plus normalized host/sni query parameters when overrides are present.
+func (e Endpoint) Key() string {
+	key := strings.TrimRight(e.URL, "/")
+	if e.Host == "" && e.SNI == "" {
+		return key
+	}
+	q := url.Values{}
+	if e.Host != "" {
+		q.Set("host", e.Host)
+	}
+	if e.SNI != "" {
+		q.Set("sni", e.SNI)
+	}
+	return key + "?" + q.Encode()
+}
+
+// HTTPClient returns an HTTP client for this endpoint. When SNI is set the
+// client verifies the server certificate against it instead of the URL host.
+func (e Endpoint) HTTPClient(timeout time.Duration, preferIPVersion string, forceHTTP2 bool) *http.Client {
+	if e.SNI != "" {
+		return dnsresolver.GetHTTPClientWithServerName(timeout, preferIPVersion, e.SNI, forceHTTP2)
+	}
+	if forceHTTP2 {
+		return dnsresolver.GetHTTPClientWithPreference(timeout, preferIPVersion)
+	}
+	return dnsresolver.GetHTTPClientWithoutHTTP2(timeout, preferIPVersion)
+}
+
+// ParseEndpoint validates raw endpoint input. Optional "host" and "sni" query
+// parameters override the HTTP Host header and the TLS ServerName; they are
+// removed from the clean URL. Other query parameters are rejected.
+func ParseEndpoint(raw string) (Endpoint, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return "", fmt.Errorf("empty endpoint")
+		return Endpoint{}, fmt.Errorf("empty endpoint")
 	}
 	if !strings.Contains(raw, "://") {
 		raw = "https://" + raw
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return "", fmt.Errorf("invalid endpoint %q: %w", raw, err)
+		return Endpoint{}, fmt.Errorf("invalid endpoint %q: %w", raw, err)
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" {
-		return "", fmt.Errorf("unsupported endpoint scheme %q in %q", u.Scheme, raw)
+		return Endpoint{}, fmt.Errorf("unsupported endpoint scheme %q in %q", u.Scheme, raw)
 	}
 	if u.Hostname() == "" {
-		return "", fmt.Errorf("endpoint %q has no host", raw)
+		return Endpoint{}, fmt.Errorf("endpoint %q has no host", raw)
 	}
 	if u.User != nil {
-		return "", fmt.Errorf("endpoint must not contain userinfo credentials")
+		return Endpoint{}, fmt.Errorf("endpoint must not contain userinfo credentials")
+	}
+	ep := Endpoint{}
+	if u.RawQuery != "" {
+		q, qerr := url.ParseQuery(u.RawQuery)
+		if qerr != nil {
+			return Endpoint{}, fmt.Errorf("invalid endpoint query %q: %w", raw, qerr)
+		}
+		for name := range q {
+			if name != "host" && name != "sni" {
+				return Endpoint{}, fmt.Errorf("unsupported endpoint query parameter %q", name)
+			}
+		}
+		if vs := q["host"]; len(vs) > 0 {
+			host, herr := normalizeHostOverride(vs[0])
+			if herr != nil {
+				return Endpoint{}, fmt.Errorf("invalid endpoint host override %q: %w", vs[0], herr)
+			}
+			ep.Host = host
+		}
+		if vs := q["sni"]; len(vs) > 0 {
+			sni, serr := normalizeSNIOverride(vs[0])
+			if serr != nil {
+				return Endpoint{}, fmt.Errorf("invalid endpoint sni override %q: %w", vs[0], serr)
+			}
+			ep.SNI = sni
+		}
+		if ep.SNI == "" && ep.Host != "" {
+			ep.SNI = hostOnly(ep.Host)
+		}
 	}
 	u.Scheme = scheme
 	u.Path = strings.TrimRight(u.Path, "/")
 	u.RawPath = ""
 	u.RawQuery = ""
 	u.Fragment = ""
-	return u.String(), nil
+	ep.URL = u.String()
+	return ep, nil
+}
+
+func hostOnly(hostport string) string {
+	if host, _, err := net.SplitHostPort(hostport); err == nil {
+		return host
+	}
+	return strings.TrimSuffix(strings.TrimPrefix(hostport, "["), "]")
+}
+
+func normalizeHostOverride(raw string) (string, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return "", fmt.Errorf("empty host")
+	}
+	if strings.ContainsAny(v, " \t\r\n/\\@?&#") {
+		return "", fmt.Errorf("contains invalid characters")
+	}
+	host := v
+	if h, port, err := net.SplitHostPort(v); err == nil {
+		if n, perr := strconv.Atoi(port); perr != nil || n <= 0 || n > 65535 {
+			return "", fmt.Errorf("invalid port %q", port)
+		}
+		host = h
+	} else if strings.Contains(v, ":") && net.ParseIP(v) == nil {
+		return "", fmt.Errorf("invalid host:port")
+	}
+	if !validEndpointHost(host) {
+		return "", fmt.Errorf("not a valid hostname or IP")
+	}
+	return v, nil
+}
+
+func normalizeSNIOverride(raw string) (string, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return "", fmt.Errorf("empty sni")
+	}
+	if strings.ContainsAny(v, " \t\r\n/\\@?&#[]") {
+		return "", fmt.Errorf("contains invalid characters")
+	}
+	if strings.Contains(v, ":") && net.ParseIP(v) == nil {
+		return "", fmt.Errorf("sni must not contain a port")
+	}
+	if !validEndpointHost(v) {
+		return "", fmt.Errorf("not a valid hostname or IP")
+	}
+	return v, nil
+}
+
+func validEndpointHost(host string) bool {
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	for _, label := range strings.Split(strings.TrimSuffix(host, "."), ".") {
+		if label == "" || len(label) > 63 {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+				continue
+			}
+			return false
+		}
+	}
+	return true
+}
+
+// Normalize validates and canonicalizes one endpoint URL (including optional
+// host/sni overrides) to its pool key.
+func Normalize(raw string) (string, error) {
+	ep, err := ParseEndpoint(raw)
+	if err != nil {
+		return "", err
+	}
+	return ep.Key(), nil
+}
+
+// Resolve parses a pool key (or raw endpoint string) back into an Endpoint.
+func Resolve(key string) Endpoint {
+	ep, err := ParseEndpoint(key)
+	if err != nil {
+		return Endpoint{URL: key}
+	}
+	return ep
 }
 
 // Init replaces the process-wide default pool from a raw endpoint list.
@@ -213,9 +374,10 @@ func (p *Pool) probe(ctx context.Context, base string) error {
 	//   - Cloudflare-proxied origin down -> CF returns 5xx, mark unhealthy
 	//   - 4xx (WAF challenge, auth failure, missing route) is not usable either
 	//   - wrong-host / SPA fallback 200 is not a usable panel endpoint
+	ep := Resolve(base)
 	probeCtx, cancel := context.WithTimeout(ctx, p.probeTimeout)
 	defer cancel()
-	baseClient := dnsresolver.GetHTTPClientWithPreference(p.probeTimeout, pkg_flags.GlobalConfig.PreferIPVersion)
+	baseClient := ep.HTTPClient(p.probeTimeout, pkg_flags.GlobalConfig.PreferIPVersion, true)
 	client := &http.Client{
 		Transport: baseClient.Transport,
 		Timeout:   p.probeTimeout,
@@ -223,9 +385,12 @@ func (p *Pool) probe(ctx context.Context, base string) error {
 			return http.ErrUseLastResponse
 		},
 	}
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, strings.TrimRight(base, "/")+"/api/version", nil)
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, strings.TrimRight(ep.URL, "/")+"/api/version", nil)
 	if err != nil {
 		return err
+	}
+	if ep.Host != "" {
+		req.Host = ep.Host
 	}
 	resp, err := client.Do(req)
 	if err != nil {

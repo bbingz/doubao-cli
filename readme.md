@@ -24,6 +24,19 @@ agent 参数可以通过命令行参数、环境变量或 JSON 配置文件传�
 
 Agent 会对健康端点做 HTTP 请求轮询、WebSocket 断线重连时轮换端点；连接失败、4xx（WAF/鉴权/错路由）或 5xx 会立即标记该端点不可用并切换下一个，后台每 15 秒请求 `/api/version` 探测（不跟随重定向；要求 HTTP 200 且返回 panel JSON `status=success` 与非空 `data.version`，响应体上限 64KiB；错误 Host/SPA 回退的 200 视为不可用；4xx/5xx 不可用，3xx 视为可达以兼容 80 中继），恢复后自动重新纳入。basic-info 上传单端点超时 5 秒，黑洞主端点可快速切换。WebSocket 每 30 秒 Ping 并带 75 秒读超时/Pong 续期，半开连接会自动断开重连；重连采用指数退避 + ±25% 抖动（上限 5 分钟）；POST fallback 拉取成功后至少间隔 1 秒，避免忙循环。裸域名/IP 未写 scheme 时默认 `https://`。
 
+### 经四层中转（realm / iptables DNAT）回连面板
+
+如果节点不能直连面板、需要经多台只做 TCP 转发的 VPS 回连，可在端点 URL 上加 `host` / `sni` 覆盖参数：
+
+```bash
+./doubao-cli -e "https://198.51.100.10:443?host=panel.example.com&sni=panel.example.com,https://198.51.100.11:443?host=panel.example.com&sni=panel.example.com,https://panel.example.com" --token "your-token"
+```
+
+- `host`：HTTP 请求的 `Host` 头；`sni`：TLS 证书校验名（域名时同时作为 SNI 发送；IP 字面量时 Go 不发 SNI，只用于证书校验）。只写 `host` 时 `sni` 默认取 `host`（去掉端口）。两者必须与面板证书上的名字一致（域名或 IP）。
+- TCP 连接仍拨向 URL 里的中转 VPS，但 TLS 校验与 HTTP Host 都按面板身份进行；中转 VPS 只转发密文，不需要证书、不需要改面板，也不需要 `AGENT_IGNORE_UNSAFE_CERT`。
+- 不带参数的端点行为不变；`host` / `sni` 不能与其它 query 参数混用。
+- 中转 VPS 只需把 TCP 443（或所选端口）DNAT 到面板 443（如 `iptables -t nat -A PREROUTING -p tcp --dport 443 -j DNAT --to-destination <PANEL_IP>:443` 加 `MASQUERADE`，或 realm 等价配置）。
+
 ### 定期拉取回联地址（bootstrap / OTA-lite）
 
 Agent 可以按固定周期（默认 12h，可设 8h/12h/24h 或任意 Go duration）从 URL 拉取 JSON 端点清单，动态合并到端点池：

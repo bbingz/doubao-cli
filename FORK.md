@@ -132,6 +132,14 @@ doubao-cli -e https://panel.example.com,https://1.2.3.4
   so a blackholed primary endpoint fails over to the next one quickly.
 * The installer config parsers merge repeated `-e/--endpoint` values into the
   comma-separated `endpoint` field in `config.json`.
+* Endpoint URLs accept optional `?host=<name>&sni=<name>` overrides for
+  reaching the panel through layer-4 relays (realm / iptables DNAT) whose TCP
+  address differs from the panel identity: HTTP requests send `Host: <host>`
+  and TLS clients/WebSocket dialers verify (and, for DNS names, send SNI for)
+  `<sni>`. `sni` defaults to `host` without its port when only `host` is given.
+  The clean URL is used for the TCP connection and path building; overrides are
+  preserved in the pool key, logs, `Contains` and bootstrap manifest endpoints.
+  No override keeps the previous behaviour.
 
 ## Periodic endpoint manifest (bootstrap / OTA-lite)
 

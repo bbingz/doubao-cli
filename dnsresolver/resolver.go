@@ -44,6 +44,7 @@ type httpClientKey struct {
 	ignoreUnsafeCert bool
 	preferIPVersion  string
 	forceHTTP2       bool
+	serverName       string
 }
 
 // SetCustomDNSServer 设置自定义DNS服务器
@@ -181,6 +182,33 @@ func GetHTTPClientWithPreference(timeout time.Duration, preferIPVersion string) 
 // stream resets while leaving the control-plane clients on HTTP/2.
 func GetHTTPClientWithoutHTTP2(timeout time.Duration, preferIPVersion string) *http.Client {
 	return getHTTPClient(timeout, normalizeIPVersionPreference(preferIPVersion), false)
+}
+
+// GetHTTPClientWithServerName returns an HTTP client like
+// GetHTTPClientWithPreference/WithoutHTTP2 but pins the TLS ServerName used
+// for certificate verification (and SNI for DNS names). It is used for
+// endpoints reached through layer-4 relays whose TCP address differs from the
+// panel identity.
+func GetHTTPClientWithServerName(timeout time.Duration, preferIPVersion, serverName string, forceHTTP2 bool) *http.Client {
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	preferIPVersion = normalizeIPVersionPreference(preferIPVersion)
+	key := httpClientKey{timeout: timeout, ignoreUnsafeCert: flags.IgnoreUnsafeCert, preferIPVersion: preferIPVersion, forceHTTP2: forceHTTP2, serverName: serverName}
+	httpClientMu.Lock()
+	defer httpClientMu.Unlock()
+	if client := httpClients[key]; client != nil {
+		return client
+	}
+	client := &http.Client{
+		Transport: buildTransportWithPreferenceAndHTTP2(timeout, &tls.Config{
+			InsecureSkipVerify: flags.IgnoreUnsafeCert,
+			ServerName:         serverName,
+		}, preferIPVersion, forceHTTP2),
+		Timeout: timeout,
+	}
+	httpClients[key] = client
+	return client
 }
 
 func getHTTPClient(timeout time.Duration, preferIPVersion string, forceHTTP2 bool) *http.Client {

@@ -15,7 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/komari-monitor/komari-agent/dnsresolver"
 	"github.com/komari-monitor/komari-agent/internal/brand"
 	"github.com/komari-monitor/komari-agent/internal/endpointpool"
 	"github.com/komari-monitor/komari-agent/protocol/transport"
@@ -338,7 +337,6 @@ func postV2RPC(payload interface{}) error {
 			compressed = true
 		}
 	}
-	client := dnsresolver.GetHTTPClientWithPreference(10*time.Second, flags.PreferIPVersion)
 	pool := endpointpool.Default()
 	tried := make(map[string]bool)
 	var lastErr error
@@ -348,18 +346,22 @@ func postV2RPC(payload interface{}) error {
 			break
 		}
 		tried[base] = true
-		endpoint := base + "/api/clients/v2/rpc?token=" + flags.Token
+		ep := endpointpool.Resolve(base)
+		endpoint := ep.URL + "/api/clients/v2/rpc?token=" + flags.Token
 		req, err := http.NewRequest("POST", endpoint, bytes.NewReader(body))
 		if err != nil {
 			lastErr = err
 			continue
+		}
+		if ep.Host != "" {
+			req.Host = ep.Host
 		}
 		req.Header.Set("Content-Type", "application/json")
 		if compressed {
 			req.Header.Set("Content-Encoding", "gzip")
 		}
 		started := time.Now()
-		resp, err := client.Do(req)
+		resp, err := ep.HTTPClient(10*time.Second, flags.PreferIPVersion, true).Do(req)
 		if err != nil {
 			pool.MarkFailure(base, err)
 			lastErr = errors.New(endpointpool.SanitizeError(err))

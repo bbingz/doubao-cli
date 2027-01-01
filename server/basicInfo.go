@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/komari-monitor/komari-agent/dnsresolver"
 	"github.com/komari-monitor/komari-agent/internal/endpointpool"
 	monitoring "github.com/komari-monitor/komari-agent/monitoring/unit"
 	"github.com/komari-monitor/komari-agent/protocol/transport"
@@ -81,7 +80,6 @@ func tryUploadDataWithProtocol(data map[string]interface{}) error {
 		}
 	}
 
-	client := dnsresolver.GetHTTPClientWithPreference(basicInfoAttemptTimeout, flags.PreferIPVersion)
 	pool := endpointpool.Default()
 	tried := make(map[string]bool)
 	var lastErr error
@@ -91,18 +89,22 @@ func tryUploadDataWithProtocol(data map[string]interface{}) error {
 			break
 		}
 		tried[base] = true
-		endpoint := base + "/api/clients/v2/rpc?token=" + flags.Token
+		ep := endpointpool.Resolve(base)
+		endpoint := ep.URL + "/api/clients/v2/rpc?token=" + flags.Token
 		req, err := http.NewRequest("POST", endpoint, bytes.NewReader(body))
 		if err != nil {
 			lastErr = err
 			continue
+		}
+		if ep.Host != "" {
+			req.Host = ep.Host
 		}
 		req.Header.Set("Content-Type", "application/json")
 		if compressed {
 			req.Header.Set("Content-Encoding", "gzip")
 		}
 		started := time.Now()
-		resp, err := client.Do(req)
+		resp, err := ep.HTTPClient(basicInfoAttemptTimeout, flags.PreferIPVersion, true).Do(req)
 		if err != nil {
 			pool.MarkFailure(base, err)
 			lastErr = errors.New(endpointpool.SanitizeError(err))

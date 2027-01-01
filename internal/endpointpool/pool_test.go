@@ -232,3 +232,66 @@ func TestSetDynamicNewEntriesStartUnhealthyUntilProbed(t *testing.T) {
 		t.Fatalf("refresh reset health of existing dynamic endpoint: %+v", snap[1])
 	}
 }
+
+func TestParseEndpointHostSNIOverrides(t *testing.T) {
+	ep, err := ParseEndpoint("https://203.0.113.10:443?host=103.135.248.58&sni=103.135.248.58")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ep.URL != "https://203.0.113.10:443" || ep.Host != "103.135.248.58" || ep.SNI != "103.135.248.58" {
+		t.Fatalf("ParseEndpoint = %+v", ep)
+	}
+	wantKey := "https://203.0.113.10:443?host=103.135.248.58&sni=103.135.248.58"
+	if got := ep.Key(); got != wantKey {
+		t.Fatalf("Key = %q, want %q", got, wantKey)
+	}
+	// Normalize is idempotent and keeps overrides.
+	norm, err := Normalize(ep.Key())
+	if err != nil || norm != wantKey {
+		t.Fatalf("Normalize(key) = %q, %v", norm, err)
+	}
+	// host alone implies SNI from the host (port stripped when present).
+	ep2, err := ParseEndpoint("https://203.0.113.10?host=panel.example.com:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ep2.Host != "panel.example.com:443" || ep2.SNI != "panel.example.com" {
+		t.Fatalf("host-only override = %+v", ep2)
+	}
+	// No overrides keeps the old clean behaviour.
+	ep3, err := ParseEndpoint("https://panel.example.com/")
+	if err != nil || ep3.URL != "https://panel.example.com" || ep3.Host != "" || ep3.SNI != "" || ep3.Key() != "https://panel.example.com" {
+		t.Fatalf("plain endpoint = %+v, %v", ep3, err)
+	}
+	for _, raw := range []string{
+		"https://203.0.113.10?host=bad host",
+		"https://203.0.113.10?host=a/b",
+		"https://203.0.113.10?host=",
+		"https://203.0.113.10?sni=example.com:443",
+		"https://203.0.113.10?sni=",
+		"https://203.0.113.10?foo=bar",
+	} {
+		if _, err := ParseEndpoint(raw); err == nil {
+			t.Fatalf("ParseEndpoint(%q) accepted, want error", raw)
+		}
+	}
+}
+
+func TestPoolKeepsOverridesDistinct(t *testing.T) {
+	p, err := New("https://203.0.113.10:443?host=a.example&sni=a.example,https://203.0.113.10:443?host=b.example&sni=b.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Len() != 2 {
+		t.Fatalf("pool len = %d, want 2 (same URL with different overrides)", p.Len())
+	}
+	first, _ := p.Pick()
+	second, _ := p.Pick()
+	ep1, ep2 := Resolve(first), Resolve(second)
+	if ep1.URL != "https://203.0.113.10:443" || ep2.URL != "https://203.0.113.10:443" {
+		t.Fatalf("clean URLs = %q / %q", ep1.URL, ep2.URL)
+	}
+	if ep1.Host == ep2.Host {
+		t.Fatalf("overrides collapsed: %+v %+v", ep1, ep2)
+	}
+}

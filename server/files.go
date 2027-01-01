@@ -21,7 +21,6 @@ import (
 	"time"
 
 	pkg_flags "github.com/komari-monitor/komari-agent/cmd/flags"
-	"github.com/komari-monitor/komari-agent/dnsresolver"
 	"github.com/komari-monitor/komari-agent/internal/brand"
 	"github.com/komari-monitor/komari-agent/internal/endpointpool"
 	v2 "github.com/komari-monitor/komari-agent/protocol/v2"
@@ -812,7 +811,6 @@ func postFileResult(result v2.FileResult) {
 	// File read results can carry large payloads; keep the longer per-attempt
 	// timeout here (unlike the small RPC/result posts) and rely on the
 	// four-attempt endpoint rotation below for failover.
-	client := dnsresolver.GetHTTPClientWithPreference(60*time.Second, flags.PreferIPVersion)
 	pool := endpointpool.Default()
 	tried := make(map[string]bool)
 	const maxAttempts = 4
@@ -828,15 +826,19 @@ func postFileResult(result v2.FileResult) {
 			break
 		}
 		tried[base] = true
-		endpoint := base + "/api/clients/v2/rpc?token=" + flags.Token
+		ep := endpointpool.Resolve(base)
+		endpoint := ep.URL + "/api/clients/v2/rpc?token=" + flags.Token
 		req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
 		if err != nil {
 			log.Printf("failed to create file result request: %v", err)
 			return
 		}
+		if ep.Host != "" {
+			req.Host = ep.Host
+		}
 		req.Header.Set("Content-Type", "application/json")
 		started := time.Now()
-		response, err := client.Do(req)
+		response, err := ep.HTTPClient(60*time.Second, flags.PreferIPVersion, true).Do(req)
 		if response != nil {
 			_, _ = io.Copy(io.Discard, response.Body)
 			_ = response.Body.Close()

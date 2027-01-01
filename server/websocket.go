@@ -230,9 +230,10 @@ func dialWebSocketFromPool(pool *endpointpool.Pool, maxRetries int, reconnectInt
 		}
 		tried[base] = true
 		attemptedInRound++
-		websocketEndpoint := buildWebSocketEndpointFor(base)
+		ep := endpointpool.Resolve(base)
+		websocketEndpoint := buildWebSocketEndpointForEndpoint(ep)
 		started := time.Now()
-		conn, err := connectWebSocket(websocketEndpoint)
+		conn, err := connectWebSocketWithOverride(websocketEndpoint, ep.Host, ep.SNI)
 		if err == nil {
 			pool.MarkSuccess(base, time.Since(started))
 			return conn, base, false
@@ -253,7 +254,11 @@ func dialWebSocketFromPool(pool *endpointpool.Pool, maxRetries int, reconnectInt
 }
 
 func buildWebSocketEndpointFor(base string) string {
-	websocketEndpoint := strings.TrimSuffix(base, "/") + "/api/clients/v2/rpc?token=" + flags.Token
+	return buildWebSocketEndpointForEndpoint(endpointpool.Resolve(base))
+}
+
+func buildWebSocketEndpointForEndpoint(ep endpointpool.Endpoint) string {
+	websocketEndpoint := strings.TrimSuffix(ep.URL, "/") + "/api/clients/v2/rpc?token=" + flags.Token
 	websocketEndpoint = "ws" + strings.TrimPrefix(websocketEndpoint, "http")
 	if convertedEndpoint, err := utils.ConvertIDNToASCII(websocketEndpoint); err == nil {
 		return convertedEndpoint
@@ -304,12 +309,13 @@ func runPostFallback(websocketEndpoint string, interval float64, onRestartRequir
 				reconnectTimer.Reset(reconnectDelay(minPositiveInterval(flags.ReconnectInterval), reconnectFailures))
 				continue
 			}
+			ep := endpointpool.Resolve(base)
 			target := websocketEndpoint
 			if target == "" {
-				target = buildWebSocketEndpointFor(base)
+				target = buildWebSocketEndpointForEndpoint(ep)
 			}
 			started := time.Now()
-			conn, err := connectWebSocket(target)
+			conn, err := connectWebSocketWithOverride(target, ep.Host, ep.SNI)
 			if err == nil {
 				pool.MarkSuccess(base, time.Since(started))
 				return conn, base, nil
@@ -389,7 +395,6 @@ func postV2RequestContextWithTimeout(ctx context.Context, payload []byte, timeou
 			compressed = true
 		}
 	}
-	client := dnsresolver.GetHTTPClientWithPreference(timeout, flags.PreferIPVersion)
 	pool := endpointpool.Default()
 	tried := make(map[string]bool)
 	var lastErr error
@@ -399,18 +404,22 @@ func postV2RequestContextWithTimeout(ctx context.Context, payload []byte, timeou
 			break
 		}
 		tried[base] = true
-		endpoint := base + "/api/clients/v2/rpc?token=" + flags.Token
+		ep := endpointpool.Resolve(base)
+		endpoint := ep.URL + "/api/clients/v2/rpc?token=" + flags.Token
 		req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(body))
 		if err != nil {
 			lastErr = err
 			continue
+		}
+		if ep.Host != "" {
+			req.Host = ep.Host
 		}
 		req.Header.Set("Content-Type", "application/json")
 		if compressed {
 			req.Header.Set("Content-Encoding", "gzip")
 		}
 		started := time.Now()
-		resp, err := client.Do(req)
+		resp, err := ep.HTTPClient(timeout, flags.PreferIPVersion, true).Do(req)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -532,9 +541,20 @@ func markV2EventSeen(id string) bool {
 }
 
 func connectWebSocket(websocketEndpoint string) (*ws.SafeConn, error) {
-	dialer := newWSDialer()
+	return connectWebSocketWithOverride(websocketEndpoint, "", "")
+}
 
-	conn, resp, err := dialer.Dial(websocketEndpoint, nil)
+// connectWebSocketWithOverride dials a WebSocket, optionally overriding the
+// HTTP Host header and TLS ServerName for endpoints reached through an L4
+// relay that forwards to the real panel.
+func connectWebSocketWithOverride(websocketEndpoint, hostOverride, sni string) (*ws.SafeConn, error) {
+	dialer := newWSDialerFor(sni)
+	var header http.Header
+	if hostOverride != "" {
+		header = http.Header{"Host": []string{hostOverride}}
+	}
+
+	conn, resp, err := dialer.Dial(websocketEndpoint, header)
 	if err != nil {
 		if resp != nil && resp.StatusCode != 101 {
 			return nil, &httpStatusError{StatusCode: resp.StatusCode, Status: resp.Status}
@@ -733,16 +753,21 @@ func establishTerminalConnectionWithCwd(token, id, endpoint string, shellIntegra
 			tried[base] = true
 			attemptedInRound++
 		}
-		target := strings.TrimSuffix(base, "/") + "/api/clients/terminal?token=" + token + "&id=" + url.QueryEscape(id)
+		ep := endpointpool.Resolve(base)
+		target := strings.TrimSuffix(ep.URL, "/") + "/api/clients/terminal?token=" + token + "&id=" + url.QueryEscape(id)
 		target = "ws" + strings.TrimPrefix(target, "http")
 		if convertedEndpoint, err := utils.ConvertIDNToASCII(target); err == nil {
 			target = convertedEndpoint
 		} else {
 			log.Printf("Warning: Failed to convert Terminal WebSocket IDN to ASCII: %v", err)
 		}
-		dialer := newWSDialer()
+		dialer := newWSDialerFor(ep.SNI)
+		var header http.Header
+		if ep.Host != "" {
+			header = http.Header{"Host": []string{ep.Host}}
+		}
 		started := time.Now()
-		conn, resp, err := dialer.Dial(target, nil)
+		conn, resp, err := dialer.Dial(target, header)
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
 		}
@@ -841,14 +866,21 @@ func isTerminalPermanentReject(statusCode int) bool {
 
 // newWSDialer 构造统一的 WebSocket 拨号器（自定义解析、IPv4/IPv6 动态排序、可选 TLS 忽略）
 func newWSDialer() *websocket.Dialer {
+	return newWSDialerFor("")
+}
+
+// newWSDialerFor builds a dialer that verifies TLS against sni when set (used
+// for endpoints reached through an L4 relay whose TCP address differs from the
+// panel identity).
+func newWSDialerFor(sni string) *websocket.Dialer {
 	d := &websocket.Dialer{
 		HandshakeTimeout:  15 * time.Second,
 		NetDialContext:    dnsresolver.GetDialContextWithPreference(15*time.Second, flags.PreferIPVersion),
 		Proxy:             http.ProxyFromEnvironment,
 		EnableCompression: !flags.DisableCompression,
 	}
-	if flags.IgnoreUnsafeCert {
-		d.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	if flags.IgnoreUnsafeCert || sni != "" {
+		d.TLSClientConfig = &tls.Config{InsecureSkipVerify: flags.IgnoreUnsafeCert, ServerName: sni}
 	}
 	return d
 }

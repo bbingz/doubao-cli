@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
@@ -192,5 +193,20 @@ func TestDialIPsAgainstRealListener(t *testing.T) {
 	defer conn.Close()
 	if got := remoteHost(conn); !strings.HasPrefix(got, "127.0.0.1:") {
 		t.Fatalf("connected to %s, want 127.0.0.1", got)
+	}
+}
+
+func TestGetHTTPClientWithServerName(t *testing.T) {
+	client := GetHTTPClientWithServerName(5*time.Second, "", "panel.example", true)
+	transport, ok := client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport type = %T", client.Transport)
+	}
+	if transport.TLSClientConfig == nil || transport.TLSClientConfig.ServerName != "panel.example" {
+		t.Fatalf("TLSClientConfig = %+v, want ServerName panel.example", transport.TLSClientConfig)
+	}
+	plain := GetHTTPClientWithPreference(5*time.Second, "")
+	if plain == client {
+		t.Fatal("ServerName client reused plain client")
 	}
 }
